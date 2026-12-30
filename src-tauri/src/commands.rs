@@ -156,6 +156,7 @@ pub fn proxy_status(state: State<'_, Arc<AppState>>) -> R<Value> {
         "hasKey": !ps.api_key.trim().is_empty(),
         "blocker": blocker,
         "baseUrl": format!("http://{}:{}/v1", ps.host, ps.port),
+        "modelCooldowns": state.list_model_cooldowns(),
     }))
 }
 
@@ -179,6 +180,29 @@ pub fn set_account_enabled(state: State<'_, Arc<AppState>>, uid: String, enabled
 #[tauri::command]
 pub fn set_account_tags(state: State<'_, Arc<AppState>>, uid: String, tags: Vec<String>) -> R<()> {
     state.accounts.set_tags(&uid, tags)
+}
+
+#[tauri::command]
+pub fn set_account_pool_tag(state: State<'_, Arc<AppState>>, uid: String, tag: String) -> R<()> {
+    let t = tag.trim();
+    if t.is_empty() || t.len() > 32 || t.contains(char::is_whitespace) {
+        return Err(WmError::Config("用途标签需为 1–32 位非空字符（如 general / proxy / desktop）".into()));
+    }
+    state.accounts.set_pool_tag(&uid, t.to_string())
+}
+
+/// 用户手动恢复账号状态（例如已在其它处重新登录后清掉本地掉号标记）并清理其冷却。
+#[tauri::command]
+pub fn clear_account_auth_invalid(state: State<'_, Arc<AppState>>, uid: String) -> R<()> {
+    state.accounts.set_auth_invalid(&uid, false, "")?;
+    state.clear_cooling(&uid);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn clear_account_cooldown(state: State<'_, Arc<AppState>>, uid: String) -> R<()> {
+    state.clear_cooling(&uid);
+    Ok(())
 }
 
 #[tauri::command]
@@ -653,6 +677,60 @@ pub fn dashboard_requests(
 
 /// 各账号「真实扣费」：逐账号拉官方 get-user-request-usage 汇总区间内实际消耗积分。
 /// 与代理侧「估算积分」互为对照——这才是能和官方后台对账的数字。
+// ---------- 0.2.0 新增：Token 保活 / 奖励领取 / CLI 与桌面切号 / 客户端配置 / 更新检查 ----------
+#[tauri::command]
+pub async fn run_token_keepalive_now(state: State<'_, Arc<AppState>>) -> R<Vec<scheduler::KeepaliveResult>> {
+    Ok(scheduler::keepalive_tokens(state.inner().clone()).await)
+}
+
+#[tauri::command]
+pub async fn claim_rewards_now(
+    state: State<'_, Arc<AppState>>,
+    uids: Option<Vec<String>>,
+) -> R<Vec<scheduler::RewardClaimAccountResult>> {
+    Ok(scheduler::claim_available_rewards(state.inner().clone(), uids).await)
+}
+
+#[tauri::command]
+pub fn codebuddy_cli_status(state: State<'_, Arc<AppState>>) -> R<Value> {
+    Ok(crate::cli_switch::cli_status(state.inner()))
+}
+
+#[tauri::command]
+pub async fn codebuddy_cli_switch(state: State<'_, Arc<AppState>>, uid: String) -> R<Value> {
+    crate::cli_switch::switch_to_account(state.inner(), &uid, "manual").await
+}
+
+#[tauri::command]
+pub async fn codebuddy_cli_rotate_now(state: State<'_, Arc<AppState>>, force: Option<bool>) -> R<Value> {
+    crate::cli_switch::rotate_best_account(state.inner(), force.unwrap_or(true)).await
+}
+
+#[tauri::command]
+pub async fn desktop_client_switch(state: State<'_, Arc<AppState>>, uid: String) -> R<Value> {
+    crate::cli_switch::switch_desktop_account(state.inner(), &uid).await
+}
+
+#[tauri::command]
+pub fn client_config_preview(state: State<'_, Arc<AppState>>, target: String) -> R<Value> {
+    crate::integrations::client_config_preview(state.inner(), &target)
+}
+
+#[tauri::command]
+pub fn client_config_write(state: State<'_, Arc<AppState>>, target: String) -> R<Value> {
+    crate::integrations::client_config_write(state.inner(), &target)
+}
+
+#[tauri::command]
+pub async fn check_update() -> R<Value> {
+    crate::integrations::check_update().await
+}
+
+#[tauri::command]
+pub fn open_release_url(url: String) -> R<()> {
+    crate::integrations::open_external_https(&url)
+}
+
 #[tauri::command]
 pub async fn dashboard_account_billing(
     state: State<'_, Arc<AppState>>,

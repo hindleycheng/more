@@ -37,6 +37,28 @@ export interface Account {
   streak_days: number;
   has_local_token: boolean;
   created_at: string;
+  pool_tag: string; // general / proxy / desktop
+  auth_invalid: boolean;
+  auth_invalid_reason: string;
+  session_uuid?: string;
+}
+
+export interface ModelCooldownItem {
+  uid: string;
+  nickname: string;
+  model: string;
+  untilMs: number;
+  remainSec: number;
+  strikes: number;
+  isQuota: boolean;
+}
+
+export interface ProxyApiKey {
+  key: string;
+  label: string;
+  enabled: boolean;
+  allowedPoolTags: string[];
+  dailyCreditLimit: number;
 }
 
 export interface AuthTokens {
@@ -102,13 +124,25 @@ export interface ProxySettings {
   host: string;
   port: number;
   apiKey: string;
+  extraApiKeys: ProxyApiKey[];
   strategy: Strategy;
   expiringWindowDays: number;
   contextWindow: number;
   reasoningEffort: string; // low/medium/high/none
   defaultModel: string;
+  modelMap: Record<string, string>;
   stickyTtlMin: number;
   maxRetries: number;
+  maxConcurrencyPerAccount: number;
+  rateLimitBaseSec: number;
+  rateLimitMaxBackoffMin: number;
+  excludeDesktopAccounts: boolean;
+  clientVersion: string;
+  routeThinkModel: string;
+  routeLongContextModel: string;
+  routeLongContextTokens: number;
+  routeLightModel: string;
+  routeLightMaxChars: number;
 }
 
 export interface CheckinSettings {
@@ -134,6 +168,11 @@ export interface AppSettings {
   consentAccepted: boolean;
   /** 低额度通知阈值（0 = 关闭提醒）。 */
   lowBalanceAlert: number;
+  tokenKeepaliveEnabled: boolean;
+  tokenKeepaliveTime: string;
+  rewardAutoClaimEnabled: boolean;
+  cliRotateEnabled: boolean;
+  cliRotateIntervalMin: number;
 }
 
 export interface ProxyStatus {
@@ -145,6 +184,35 @@ export interface ProxyStatus {
   /** 反代没能起来的明确原因；为空表示没有阻碍。 */
   blocker?: string | null;
   baseUrl: string;
+  modelCooldowns?: ModelCooldownItem[];
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string | null;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  checkedVia?: string;
+}
+
+export interface CliStatus {
+  settingsPath: string;
+  settingsExists: boolean;
+  configuredViaEnv: boolean;
+  helperPath?: string | null;
+  activeUid: string;
+  activeNickname: string;
+  updatedAtMs: number;
+  source: string;
+  processEnvOverride: boolean;
+}
+
+export interface RewardClaimAccountResult {
+  uid: string;
+  nickname: string;
+  claimedCount: number;
+  details: string[];
+  error?: string | null;
 }
 
 export interface PrivacyStatus {

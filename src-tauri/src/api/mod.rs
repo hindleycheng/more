@@ -192,8 +192,10 @@ impl ApiClient {
         url: &str,
         tokens: &AuthTokens,
         body: &Value,
+        client_version: &str,
+        session_id: &str,
     ) -> WmResult<reqwest::Response> {
-        let req = self
+        let mut req = self
             .authed_on(&self.http_stream, reqwest::Method::POST, url.to_string(), tokens)
             .header("Content-Type", "application/json")
             .header("Accept", match body.get("stream").and_then(|s| s.as_bool()) {
@@ -201,6 +203,15 @@ impl ApiClient {
                 _ => "application/json",
             })
             .json(body);
+        // 出站请求头对齐官方桌面端协议版本（可在设置里随官方更新调整）。
+        if !client_version.trim().is_empty() {
+            req = req
+                .header("User-Agent", format!("WorkBuddy/{}", client_version.trim()))
+                .header("X-Client-Version", client_version.trim());
+        }
+        if !session_id.trim().is_empty() {
+            req = req.header("X-Session-Id", session_id.trim());
+        }
         let resp = req.send().await?;
         Ok(resp)
     }
@@ -403,6 +414,40 @@ impl ApiClient {
     pub async fn buddy_travel_claim(&self, tokens: &AuthTokens) -> WmResult<Value> {
         let resp = self
             .post_activity("/activity/growth/buddy/travel/claim", tokens, &json!({}))
+            .await?;
+        activity_data(&resp)
+    }
+
+    /// 查询成长中心任务列表（只读；返回 data 原始结构，供上层筛 accept_status=completed）。
+    pub async fn fetch_growth_tasks(&self, tokens: &AuthTokens) -> WmResult<Value> {
+        let resp = self.get_activity("/activity/growth/tasks", tokens).await?;
+        activity_data(&resp)
+    }
+
+    /// 领取单个成长任务的奖励：仅由上层在确认 accept_status == "completed" 后调用，绝不用于做任务。
+    pub async fn claim_growth_task(&self, tokens: &AuthTokens, task_code: &str) -> WmResult<Value> {
+        if task_code.trim().is_empty() {
+            return Err(WmError::Config("task_code 为空".into()));
+        }
+        let path = format!("/activity/growth/tasks/{}/claim", urlencoding::encode(task_code));
+        let resp = self.post_activity(&path, tokens, &json!({})).await?;
+        activity_data(&resp)
+    }
+
+    /// 查询连登签到里程碑状态（只读，含 redemption_status.tiers）。
+    pub async fn fetch_growth_streak(&self, tokens: &AuthTokens) -> WmResult<Value> {
+        let resp = self.get_activity("/activity/growth/streak", tokens).await?;
+        activity_data(&resp)
+    }
+
+    /// 兑换已达成的连登档位（tier 形如 "7d"/"14d"/"28d"，仅当官方状态标记可兑换时由上层调用）。
+    pub async fn redeem_growth_tier(&self, tokens: &AuthTokens, tier: &str) -> WmResult<Value> {
+        if tier.trim().is_empty() {
+            return Err(WmError::Config("tier 为空".into()));
+        }
+        let client_token = format!("more-{}", Utc::now().timestamp_millis());
+        let resp = self
+            .post_activity("/activity/growth/redeem", tokens, &json!({ "tier": tier, "client_token": client_token }))
             .await?;
         activity_data(&resp)
     }
@@ -680,11 +725,17 @@ impl ApiClient {
         let resp = req.send().await?;
         let status = resp.status();
         let body: Value = resp.json().await.unwrap_or_else(|_| Value::Null);
-        if !status.is_success() {
-            return Err(WmError::Credential(format!("刷新失败 {status}: {}", summarize(&body))));
-        }
+        let biz_code = body.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
         let data = unwrap_data(&body);
-        let access = pick_str(&data, &["accessToken", "access_token"]).ok_or_else(|| WmError::Credential("刷新响应缺 accessToken".into()))?;
+        let access_opt = pick_str(&data, &["accessToken", "access_token"]).filter(|s| !s.trim().is_empty());
+        // 官方 12153（refresh token 失效）有时 HTTP 仍是 200、仅靠 code 标识：务必把 code 带进错误文本供上层识别。
+        if !status.is_success() || access_opt.is_none() {
+            return Err(WmError::Credential(format!(
+                "刷新失败 HTTP {status} code={biz_code}: {}",
+                summarize(&body)
+            )));
+        }
+        let access = access_opt.unwrap();
         let refresh = pick_str(&data, &["refreshToken", "refresh_token"]).unwrap_or_else(|| tokens.refresh_token.clone());
         let now = Utc::now();
         let expires_in = pick_i64(&data, &["expiresIn", "expires_in"]).unwrap_or(2419200);
@@ -1254,9 +1305,215 @@ fn value_as_f64(v: &Value) -> Option<f64> {
 
 fn summarize(v: &Value) -> String {
     let s = v.to_string();
-    if s.len() > 300 {
-        format!("{}…", &s[..300])
+    if s.chars().count() > 300 {
+        format!("{}…", s.chars().take(300).collect::<String>())
     } else {
         s
+    }
+}
+
+/// 判断 refresh_token 失败是否属于「refresh token 本身已失效/吊销」，而非临时网络或限流抖动。
+pub fn is_refresh_invalid_error(msg: &str) -> bool {
+    let lower = msg.to_lowercase();
+    lower.contains("12153")
+        || lower.contains("refresh token is invalid")
+        || lower.contains("refresh token expired")
+        || lower.contains("invalid refresh token")
+        || lower.contains("invalid_grant")
+}
+
+/// 解析 JWT 的 `iat`（签发时间，返回毫秒）。无签名验证——仅用于本机代次新旧比较。
+pub fn token_iat_ms(token: &str) -> Option<i64> {
+    use base64::Engine as _;
+    let part = token.split('.').nth(1)?;
+    // JWT 使用 base64url 无填充编码，兼容带填充与不同字母表。
+    let v = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(part)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(part))
+        .ok()?;
+    let json: Value = serde_json::from_slice(&v).ok()?;
+    let iat = json.get("iat").and_then(|x| x.as_f64())?;
+    Some((iat * 1000.0) as i64)
+}
+
+/// 判断 `new_tokens` 是否比 `old` 更新（或同等可写入）：
+/// - 优先比较 JWT `iat`；任一方解析不出 `iat` 时回落比较 `expires_at`；
+/// - 两者都无时间信息时视为可写入（不阻断正常刷新）。
+pub fn is_newer_tokens(old: Option<&AuthTokens>, new: &AuthTokens) -> bool {
+    let Some(old) = old else { return true };
+    match (token_iat_ms(&old.access_token), token_iat_ms(&new.access_token)) {
+        (Some(a), Some(b)) => return b >= a,
+        _ => {}
+    }
+    match (old.expires_at, new.expires_at) {
+        (Some(a), Some(b)) => b >= a,
+        _ => true,
+    }
+}
+
+/// 从成长任务列表里筛选「官方判定已达成但未领取」的任务：(task_code, 展示名)。
+/// 只认五态中的 `completed`（五态：not_accepted / accepted / in_progress / completed / claimed），
+/// 绝不触碰 not_accepted / accepted / in_progress，也绝不触发任何做任务或上报接口。
+pub fn parse_completed_task_codes(data: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let candidates: Vec<&Value> = if let Some(arr) = data.as_array() {
+        arr.iter().collect()
+    } else if let Some(arr) = find_opt_array(data, &["tasks", "task_list", "taskList", "list", "items"]) {
+        arr.iter().collect()
+    } else {
+        Vec::new()
+    };
+    let mut seen = HashSet::new();
+    for item in candidates {
+        let status = item
+            .get("accept_status")
+            .or_else(|| item.get("acceptStatus"))
+            .or_else(|| item.get("status"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if status != "completed" {
+            continue;
+        }
+        if item.get("locked").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let code = item
+            .get("task_code")
+            .or_else(|| item.get("taskCode"))
+            .or_else(|| item.get("code"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if code.is_empty() || !seen.insert(code.clone()) {
+            continue;
+        }
+        let name = item
+            .get("name")
+            .or_else(|| item.get("title"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(&code)
+            .to_string();
+        out.push((code, name));
+    }
+    out
+}
+
+/// 从连登 streak 数据里筛选明确处于「可兑换」状态的档位 tier 字符串（如 "7d"）。
+/// 只认明确的可领取状态字面量，避免误解服务端状态机。
+pub fn parse_redeemable_tiers(streak_data: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let tiers = streak_data
+        .get("redemption_status")
+        .or_else(|| streak_data.get("redemptionStatus"))
+        .and_then(|r| r.get("tiers"))
+        .and_then(|t| t.as_array());
+    if let Some(arr) = tiers {
+        for t in arr {
+            let status = t.get("status").and_then(|s| s.as_str()).unwrap_or("");
+            if !matches!(status, "redeemable" | "claimable" | "available") {
+                continue;
+            }
+            if t.get("redeemed").and_then(|v| v.as_bool()).unwrap_or(false)
+                || t.get("claimed").and_then(|v| v.as_bool()).unwrap_or(false)
+            {
+                continue;
+            }
+            if let Some(tier) = t.get("tier").and_then(|x| x.as_str()) {
+                if !tier.is_empty() && !out.iter().any(|x| x == tier) {
+                    out.push(tier.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn find_opt_array<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a Vec<Value>> {
+    if let Some(arr) = keys.iter().find_map(|k| v.get(*k)).and_then(|x| x.as_array()) {
+        return Some(arr);
+    }
+    match v {
+        Value::Object(map) => map.values().find_map(|x| find_opt_array(x, keys)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod token_guard_tests {
+    use super::*;
+    use base64::Engine as _;
+
+    fn fake_jwt_with_iat(iat_sec: i64) -> String {
+        let payload = json!({"iat": iat_sec, "sub": "test"});
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
+        format!("eyJhbGciOiJIUzI1NiJ9.{b64}.sig")
+    }
+
+    fn tok(access: &str, expires_ms: i64) -> AuthTokens {
+        AuthTokens {
+            access_token: access.into(),
+            refresh_token: "r".into(),
+            token_type: "Bearer".into(),
+            expires_at: Some(expires_ms),
+            refresh_expires_at: None,
+            scope: String::new(),
+            domain: String::new(),
+            uid: String::new(),
+        }
+    }
+
+    #[test]
+    fn iat_较旧的刷新结果不覆盖较新的本机凭证() {
+        let old = tok(&fake_jwt_with_iat(2000), 10);
+        let new_older = tok(&fake_jwt_with_iat(1500), 99_999_999);
+        let new_equal_or_newer = tok(&fake_jwt_with_iat(2001), 99_999_999);
+        assert!(!is_newer_tokens(Some(&old), &new_older), "iat 旧的不覆盖新的");
+        assert!(is_newer_tokens(Some(&old), &new_equal_or_newer));
+        assert!(is_newer_tokens(None, &new_older));
+    }
+
+    #[test]
+    fn 非_jwt_时回落_expires_at_比较() {
+        let old = tok("opaque-old", 5000);
+        assert!(!is_newer_tokens(Some(&old), &tok("opaque-older", 4000)));
+        assert!(is_newer_tokens(Some(&old), &tok("opaque-new", 6000)));
+    }
+
+    #[test]
+    fn refresh_失效识别不误伤普通超时() {
+        assert!(is_refresh_invalid_error("刷新失败 HTTP 401 code=12153: refresh token is invalid"));
+        assert!(is_refresh_invalid_error("invalid_grant"));
+        assert!(!is_refresh_invalid_error("网络连接失败，请检查网络后重试"));
+        assert!(!is_refresh_invalid_error("刷新失败 HTTP 429: rate limit"));
+    }
+
+    #[test]
+    fn 只挑_completed_任务绝不挑其他状态() {
+        let data = json!({
+            "tasks": [
+                {"task_code": "t1", "accept_status": "not_accepted", "name": "未接"},
+                {"task_code": "t2", "accept_status": "accepted"},
+                {"task_code": "t3", "accept_status": "in_progress"},
+                {"task_code": "t4", "accept_status": "completed", "name": "可领"},
+                {"task_code": "t5", "accept_status": "claimed"},
+                {"task_code": "t6", "accept_status": "completed", "locked": true},
+                {"task_code": "t4", "accept_status": "completed"},
+            ]
+        });
+        let got = parse_completed_task_codes(&data);
+        assert_eq!(got, vec![("t4".to_string(), "可领".to_string())]);
+    }
+
+    #[test]
+    fn 连登兑换只挑明确可兑换档位() {
+        let s = json!({
+            "redemption_status": {"tiers": [
+                {"tier": "7d", "status": "redeemable"},
+                {"tier": "14d", "status": "locked"},
+                {"tier": "28d", "status": "redeemed"},
+                {"tier": "30d", "status": "claimed"},
+            ]}
+        });
+        assert_eq!(parse_redeemable_tiers(&s), vec!["7d".to_string()]);
     }
 }

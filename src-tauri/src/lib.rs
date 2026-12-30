@@ -1,9 +1,12 @@
 //! More 后端库入口：模块装配 + Tauri Builder。
 
 mod accounts;
+mod anthropic;
 mod api;
+mod cli_switch;
 mod commands;
 mod data;
+mod integrations;
 mod debug;
 mod error;
 mod history;
@@ -239,6 +242,9 @@ pub fn run() {
         commands::credential_status,
         commands::set_account_enabled,
         commands::set_account_tags,
+        commands::set_account_pool_tag,
+        commands::clear_account_auth_invalid,
+        commands::clear_account_cooldown,
         commands::delete_account,
         commands::refresh_quota,
         commands::credit_ledger,
@@ -268,6 +274,16 @@ pub fn run() {
         commands::dashboard_import_app,
         commands::dashboard_requests,
         commands::dashboard_account_billing,
+        commands::run_token_keepalive_now,
+        commands::claim_rewards_now,
+        commands::codebuddy_cli_status,
+        commands::codebuddy_cli_switch,
+        commands::codebuddy_cli_rotate_now,
+        commands::desktop_client_switch,
+        commands::client_config_preview,
+        commands::client_config_write,
+        commands::check_update,
+        commands::open_release_url,
     ]);
 
     builder.run(tauri::generate_context!()).expect("运行 More 失败");

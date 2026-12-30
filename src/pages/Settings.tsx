@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { api, errText } from "../api";
 import { useStore } from "../store";
-import type { AppSettings, AutomationStatus, PrivacyStatus } from "../types";
+import type { AppSettings, AutomationStatus, PrivacyStatus, UpdateCheckResult } from "../types";
 import { Chip } from "../ui";
 
 export default function Settings() {
@@ -15,6 +15,21 @@ export default function Settings() {
   const [auto, setAuto] = useState<AutomationStatus | null>(null);
   const [msg, setMsg] = useState<{ tone: "good" | "bad"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [updChecking, setUpdChecking] = useState(false);
+  const [updResult, setUpdResult] = useState<UpdateCheckResult | null>(null);
+
+  const checkUpdate = async () => {
+    setUpdChecking(true);
+    setMsg(null);
+    try {
+      const r = await api.checkUpdate();
+      setUpdResult(r);
+    } catch (e) {
+      setMsg({ tone: "bad", text: errText(e) });
+    } finally {
+      setUpdChecking(false);
+    }
+  };
 
   const reloadPrivacy = () => api.privacyStatus().then(setPv).catch((e) => setMsg({ tone: "bad", text: errText(e) }));
   const reloadHealth = () => api.automationStatus().then(setAuto).catch(() => setAuto(null));
@@ -105,6 +120,104 @@ export default function Settings() {
           desc="开机后自动运行，自动任务才会在我不在场时也跑。"
           onChange={(v) => patch((s) => ({ ...s, autostart: v }), v ? "已设为开机启动" : "已取消开机启动")}
         />
+      </div>
+
+      <div className="cn-card">
+        <div className="cn-card-title">凭证保活、领奖与切号</div>
+        <Sw
+          on={settings.tokenKeepaliveEnabled}
+          title="每日 Token 保活（防掉号）"
+          desc="每天主动刷新一次所有健康账号的 refresh_token，避免放几周不用被官方吊销（不消耗积分）。"
+          onChange={(v) =>
+            patch((s) => ({ ...s, tokenKeepaliveEnabled: v }), v ? "已开启每日 Token 保活" : "已关闭每日 Token 保活")
+          }
+        />
+        <div className="cn-field" style={{ marginTop: 10 }}>
+          <label>保活时间（本地，到点后首个分钟 tick 触发；未开过 App 当天补跑）</label>
+          <input
+            className="cn-input"
+            style={{ width: 120 }}
+            type="time"
+            defaultValue={settings.tokenKeepaliveTime || "22:00"}
+            onBlur={(e) => {
+              const v = e.target.value;
+              if (/^\d{2}:\d{2}$/.test(v) && v !== settings.tokenKeepaliveTime) {
+                void patch((s) => ({ ...s, tokenKeepaliveTime: v }), "保活时间已保存");
+              }
+            }}
+          />
+        </div>
+        <div className="cn-row" style={{ gap: 8, margin: "8px 0 14px" }}>
+          <button
+            className="cn-btn sm"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                const rs = await api.runTokenKeepaliveNow();
+                const ok = rs.filter((r) => r.ok).length;
+                setMsg({ tone: ok === rs.length ? "good" : "bad", text: `Token 保活结果：${ok}/${rs.length} 成功${rs.length === 0 ? "（当前没有可保活的账号）" : ""}` });
+              } catch (e) {
+                setMsg({ tone: "bad", text: errText(e) });
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            立即执行一次保活
+          </button>
+          <button
+            className="cn-btn sm"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                const rs = await api.claimRewardsNow();
+                const n = rs.reduce((acc, r) => acc + r.claimedCount, 0);
+                setMsg({ tone: "good", text: `检查完成：本次领取 ${n} 项已达成的奖励` });
+              } catch (e) {
+                setMsg({ tone: "bad", text: errText(e) });
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            立即领取已达成的奖励
+          </button>
+        </div>
+        <Sw
+          on={settings.rewardAutoClaimEnabled}
+          title="每日自动领取已达成的奖励"
+          desc="每天自动领取一次官方已判定完成的成长任务奖励（completed）、明确可兑换的连登档位和已到站旅行。绝不伪造任务上报或替你「做任务」。默认关闭。"
+          onChange={(v) =>
+            patch((s) => ({ ...s, rewardAutoClaimEnabled: v }), v ? "已开启已达成奖励自动领取" : "已关闭已达成奖励自动领取")
+          }
+        />
+        <Sw
+          on={settings.cliRotateEnabled}
+          title="CodeBuddy CLI 自动轮换默认账号"
+          desc="按积分最近到期紧迫度定时更新 CodeBuddy CLI 后续会话使用的默认账号；绝不打断或强杀正在运行的 CLI 会话。默认关闭。"
+          onChange={(v) =>
+            patch((s) => ({ ...s, cliRotateEnabled: v }), v ? "已开启 CLI 自动轮换" : "已关闭 CLI 自动轮换")
+          }
+        />
+        <div className="cn-field" style={{ marginTop: 10 }}>
+          <label>CLI 自动轮换检查间隔（分钟）</label>
+          <input
+            className="cn-input"
+            style={{ width: 120 }}
+            type="number"
+            min={5}
+            defaultValue={settings.cliRotateIntervalMin || 60}
+            onBlur={(e) => {
+              const v = Math.max(5, Number(e.target.value) || 60);
+              if (v !== settings.cliRotateIntervalMin) {
+                void patch((s) => ({ ...s, cliRotateIntervalMin: v }), "CLI 轮换间隔已保存");
+              }
+            }}
+          />
+          <span className="cn-hint">手动切换在「猫口名册 → 客户端切号」面板里操作，开关只控制后台定时轮换。</span>
+        </div>
       </div>
 
       <div className="cn-card">
@@ -247,6 +360,26 @@ export default function Settings() {
           猫窝 More v{version} · 第三方独立工具
           <br />
           与 WorkBuddy 官方无关，也未获其授权。自动化功能请自行评估服务条款风险。
+        </div>
+        <div style={{ marginTop: 14, borderTop: "1px solid rgba(127,127,127,0.18)", paddingTop: 12 }}>
+          <div className="cn-row" style={{ gap: 8 }}>
+            <button className="cn-btn sm" disabled={updChecking} onClick={() => void checkUpdate()}>
+              {updChecking ? "检查中…" : "检查更新"}
+            </button>
+            {updResult && (
+              <button className="cn-btn sm" onClick={() => void api.openReleaseUrl(updResult.releaseUrl)}>
+                打开 GitHub Releases
+              </button>
+            )}
+          </div>
+          {updResult && (
+            <div className={`cn-hint ${updResult.hasUpdate ? "warn" : "good"}`} style={{ marginTop: 8 }}>
+              {updResult.hasUpdate
+                ? `发现新版本 v${(updResult.latestVersion || "").replace(/^v/, "")}（当前 v${updResult.currentVersion}），点上方按钮前往下载。`
+                : `当前已是最新版本（v${updResult.currentVersion}）。`}
+              <div style={{ opacity: 0.65, fontSize: 11.5 }}>检查方式：{updResult.checkedVia || "Releases 页面"}，不占用 GitHub API 限额。</div>
+            </div>
+          )}
         </div>
       </div>
 

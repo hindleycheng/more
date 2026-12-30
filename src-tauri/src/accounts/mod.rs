@@ -105,10 +105,25 @@ pub struct Account {
     /// token 是否可本机解密获得（否则需重新授权）
     pub has_local_token: bool,
     pub created_at: DateTime<Utc>,
+    /// 用途标签：general（通用）/ proxy（反代专用）/ desktop（桌面端专用，反代可避让）。与自由文本 tags 相互独立。
+    #[serde(default = "default_pool_tag")]
+    pub pool_tag: String,
+    /// refresh token 已被官方判为失效（如 12153）：暂停反代选用与后台刷新，直到重新授权。
+    #[serde(default)]
+    pub auth_invalid: bool,
+    #[serde(default)]
+    pub auth_invalid_reason: String,
+    /// 账号级稳定会话 UUID（反代出站请求头使用），首次生成后持久复用。
+    #[serde(default)]
+    pub session_uuid: String,
 }
 
 fn default_true() -> bool {
     true
+}
+
+pub fn default_pool_tag() -> String {
+    "general".into()
 }
 
 /// 内存中的注册表。
@@ -225,11 +240,64 @@ impl AccountStore {
         }
         self.persist()
     }
+
+    pub fn set_pool_tag(&self, uid: &str, tag: String) -> WmResult<()> {
+        {
+            let mut guard = self.inner.write().unwrap();
+            if let Some(a) = guard.iter_mut().find(|a| a.uid == uid) {
+                a.pool_tag = tag;
+            }
+        }
+        self.persist()
+    }
+
+    pub fn set_auth_invalid(&self, uid: &str, invalid: bool, reason: &str) -> WmResult<()> {
+        {
+            let mut guard = self.inner.write().unwrap();
+            if let Some(a) = guard.iter_mut().find(|a| a.uid == uid) {
+                a.auth_invalid = invalid;
+                a.auth_invalid_reason = if invalid { reason.to_string() } else { String::new() };
+            }
+        }
+        self.persist()
+    }
+
+    pub fn get_or_init_session_uuid(&self, uid: &str) -> String {
+        if let Some(a) = self.get(uid) {
+            if !a.session_uuid.is_empty() {
+                return a.session_uuid;
+            }
+        }
+        let new_id = uuid::Uuid::new_v4().to_string();
+        {
+            let mut guard = self.inner.write().unwrap();
+            if let Some(a) = guard.iter_mut().find(|a| a.uid == uid) {
+                a.session_uuid = new_id.clone();
+            } else {
+                return new_id;
+            }
+        }
+        let _ = self.persist();
+        new_id
+    }
 }
 
 /// 保存 token 到加密 vault。
 pub fn store_token(uid: &str, tokens: &AuthTokens) -> WmResult<()> {
     crate::vault::store_token(uid, tokens)
+}
+
+/// 带 JWT `iat` 代次保护的刷新写库：旧凭证绝不覆盖更新的凭证。
+/// 返回 Ok(true)=已写入，Ok(false)=因本机已有更新凭证而跳过。
+pub fn store_token_guarded(uid: &str, new_tokens: &AuthTokens) -> WmResult<bool> {
+    if let Some(cur) = load_token(uid) {
+        if !crate::api::is_newer_tokens(Some(&cur), new_tokens) {
+            tracing::warn!("账号 {uid} 刷新得到的 token 代次不高于本机现有 token，跳过覆盖以防倒退");
+            return Ok(false);
+        }
+    }
+    crate::vault::store_token(uid, new_tokens)?;
+    Ok(true)
 }
 
 /// 从加密 vault 读取 token。
@@ -264,10 +332,17 @@ pub fn upsert_from_oauth(
         streak_days: 0,
         has_local_token: true,
         created_at: Utc::now(),
+        pool_tag: default_pool_tag(),
+        auth_invalid: false,
+        auth_invalid_reason: String::new(),
+        session_uuid: String::new(),
     });
     acc.nickname = nickname.to_string();
     acc.account_type = account_type.to_string();
     acc.has_local_token = true;
+    // 网页授权拿到全新凭证：清除此前的掉号标记，恢复正常参与路由与刷新。
+    acc.auth_invalid = false;
+    acc.auth_invalid_reason = String::new();
     if acc.source == "scan" {
         acc.source = "oauth".into();
     }

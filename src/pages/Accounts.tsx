@@ -12,6 +12,7 @@ import {
   Popconfirm,
   Progress,
   Row,
+  Select,
   Space,
   Switch,
   Tag,
@@ -26,7 +27,7 @@ import {
 } from "@ant-design/icons";
 import { api, errText } from "../api";
 import { useStore } from "../store";
-import type { Account } from "../types";
+import type { Account, CliStatus, ModelCooldownItem } from "../types";
 import CreditLedgerDrawer from "./CreditLedgerDrawer";
 
 const sourceLabel: Record<string, string> = {
@@ -78,6 +79,115 @@ export default function Accounts() {
   const [tagOpen, setTagOpen] = useState(false);
   const [tagUid, setTagUid] = useState("");
   const [tagValue, setTagValue] = useState<string>("");
+
+  const [modelCooldowns, setModelCooldowns] = useState<ModelCooldownItem[]>([]);
+  const [cliStatus, setCliStatus] = useState<CliStatus | null>(null);
+  const [keepaliveBusy, setKeepaliveBusy] = useState(false);
+  const [claimBusy, setClaimBusy] = useState(false);
+  const [cliBusy, setCliBusy] = useState(false);
+  const [cliSelectedUid, setCliSelectedUid] = useState("");
+  const [deskSelectedUid, setDeskSelectedUid] = useState("");
+
+  const reloadAux = async () => {
+    try {
+      const p = await api.proxyStatus();
+      setModelCooldowns(p.modelCooldowns || []);
+    } catch { /* ignore */ }
+    try {
+      setCliStatus(await api.codebuddyCliStatus());
+    } catch { /* ignore */ }
+  };
+  useEffect(() => {
+    void reloadAux();
+  }, [accounts.length]);
+
+  const runKeepalive = async () => {
+    setKeepaliveBusy(true);
+    try {
+      const rs = await api.runTokenKeepaliveNow();
+      const ok = rs.filter((r) => r.ok).length;
+      if (rs.length === 0) message.info("没有可保活的账号（均已掉号或无 refresh token）");
+      else message.success(`Token 保活完成：${ok}/${rs.length} 成功`);
+      await Promise.all([reloadAccounts(), reloadAux()]);
+    } catch (e) {
+      message.error(errText(e));
+    } finally {
+      setKeepaliveBusy(false);
+    }
+  };
+
+  const runClaimRewards = async () => {
+    setClaimBusy(true);
+    try {
+      const rs = await api.claimRewardsNow();
+      const total = rs.reduce((s, r) => s + r.claimedCount, 0);
+      const lines = rs
+        .filter((r) => r.claimedCount > 0 || r.error)
+        .map((r) => `${r.nickname}：领取 ${r.claimedCount} 项${r.details.length ? "（" + r.details.join("；") + "）" : ""}${r.error ? "（" + r.error + "）" : ""}`);
+      Modal.info({
+        title: `奖励检查完成：本次领取 ${total} 项`,
+        content: (
+          <div style={{ whiteSpace: "pre-line", fontSize: 13 }}>
+            {lines.length ? lines.join("\n") : "当前没有已达成但未领取的奖励。More 只领取官方判定已达成的奖励，不会替你伪造任务。"}
+          </div>
+        ),
+      });
+      await reloadAccounts();
+    } catch (e) {
+      message.error(errText(e));
+    } finally {
+      setClaimBusy(false);
+    }
+  };
+
+  const doCliSwitch = async (uid: string) => {
+    if (!uid) return message.warning("请先选择要切到的账号");
+    setCliBusy(true);
+    try {
+      const r = await api.codebuddyCliSwitch(uid);
+      message.success(r.message);
+      await reloadAux();
+    } catch (e) {
+      message.error(errText(e));
+    } finally {
+      setCliBusy(false);
+    }
+  };
+
+  const doCliRotate = async () => {
+    setCliBusy(true);
+    try {
+      const r = await api.codebuddyCliRotateNow(true);
+      message.success(r.message || r.reason || `已按积分到期紧迫度轮换为「${r.activeNickname || ""}」`);
+      await reloadAux();
+    } catch (e) {
+      message.error(errText(e));
+    } finally {
+      setCliBusy(false);
+    }
+  };
+
+  const doDesktopSwitch = (uid: string) => {
+    if (!uid) return message.warning("请先选择要切到的账号");
+    Modal.confirm({
+      title: "切换 WorkBuddy 桌面客户端登录凭证？",
+      content: "会先备份本机 workbuddy-desktop.info 原文件，再写入目标账号凭证。应用不会强制结束你正在运行的 WorkBuddy，请在切换完成后手动退出并重启桌面客户端生效。若桌面文件受系统钥匙串加密且本机无法解析密钥，会安全中止并给出提示。",
+      okText: "备份并切换",
+      cancelText: "取消",
+      onOk: async () => {
+        try {
+          const r = await api.desktopClientSwitch(uid);
+          Modal.success({
+            title: "桌面端凭证已切换",
+            content: `${r.message}${r.backupPath ? `\n\n原文件备份：${r.backupPath}` : ""}`,
+          });
+          await reloadAux();
+        } catch (e) {
+          Modal.warning({ title: "桌面端切换未完成", content: errText(e) });
+        }
+      },
+    });
+  };
 
   useEffect(() => {
     let timer: ReturnType<typeof setInterval> | undefined;
@@ -186,10 +296,66 @@ export default function Accounts() {
         <Button icon={<ReloadOutlined />} loading={refreshing} onClick={refreshAll}>
           刷新全部积分
         </Button>
+        <Tooltip title="主动刷新所有健康账号的 refresh_token，防止长期不用被官方吊销（不消耗积分）">
+          <Button loading={keepaliveBusy} onClick={runKeepalive}>Token 立即保活</Button>
+        </Tooltip>
+        <Tooltip title="只领取官方已判定达成但未领的奖励（completed 任务、可兑换连登档位、已到站旅行），绝不伪造任务上报">
+          <Button loading={claimBusy} onClick={runClaimRewards}>领取已达成奖励</Button>
+        </Tooltip>
         <span style={{ marginLeft: "auto", opacity: 0.7 }}>
           共 {accounts.length} 个账号 · 剩余积分合计 {Math.round(totalRemaining)}
         </span>
       </div>
+
+      {accounts.length > 0 && (
+        <Card title="客户端切号（低风控路线：不经反代，直接切客户端默认账号）" size="small" style={{ marginBottom: 16 }}>
+          <Row gutter={[16, 16]}>
+            <Col xs={24} lg={13}>
+              <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                <b>CodeBuddy CLI 后续会话默认账号</b>
+                <div style={{ fontSize: 12, opacity: 0.75 }}>
+                  当前默认：{cliStatus?.activeNickname || "（未通过 More 设置过）"} · 配置：{cliStatus?.settingsPath}
+                </div>
+                {cliStatus?.processEnvOverride && (
+                  <Alert type="warning" showIcon message="检测到进程环境变量 CODEBUDDY_AUTH_TOKEN，它会覆盖 settings.json；请在系统环境变量中删除后重启本应用和 CLI。" />
+                )}
+                <Space wrap>
+                  <Select
+                    style={{ minWidth: 220 }}
+                    placeholder="选择要切到的账号"
+                    value={cliSelectedUid || undefined}
+                    onChange={setCliSelectedUid}
+                    options={accounts.map((a) => ({ value: a.uid, label: `${a.nickname}${a.auth_invalid ? "（已掉号）" : ""}` }))}
+                  />
+                  <Button type="primary" size="small" loading={cliBusy} onClick={() => doCliSwitch(cliSelectedUid)}>设为 CLI 默认账号</Button>
+                  <Tooltip title="按积分最近到期紧迫度自动挑选最优账号写入后续会话默认配置">
+                    <Button size="small" loading={cliBusy} onClick={doCliRotate}>按到期最优轮换一次</Button>
+                  </Tooltip>
+                </Space>
+                <div style={{ fontSize: 12, opacity: 0.65 }}>
+                  只更新之后新开/重载的 CLI 会话，不会强杀或切换正在运行的会话。定时自动轮换可在「窝规」开启。
+                </div>
+              </Space>
+            </Col>
+            <Col xs={24} lg={11}>
+              <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                <b>WorkBuddy 桌面客户端凭证切换</b>
+                <div style={{ fontSize: 12, opacity: 0.75 }}>写入桌面端登录文件（先完整备份），重启桌面端生效</div>
+                <Space wrap>
+                  <Select
+                    style={{ minWidth: 200 }}
+                    placeholder="选择目标账号"
+                    value={deskSelectedUid || undefined}
+                    onChange={setDeskSelectedUid}
+                    options={accounts.map((a) => ({ value: a.uid, label: a.nickname }))}
+                  />
+                  <Button size="small" onClick={() => doDesktopSwitch(deskSelectedUid)}>切换桌面端账号</Button>
+                </Space>
+              </Space>
+            </Col>
+          </Row>
+        </Card>
+      )}
 
       {accounts.length === 0 ? (
         <Empty description="暂无账号，点击「网页授权添加账号」开始" />
@@ -217,6 +383,22 @@ export default function Accounts() {
                   setTagUid(a.uid);
                   setTagValue(a.tags.join(", "));
                   setTagOpen(true);
+                }}
+                modelCooldowns={modelCooldowns.filter((m) => m.uid === a.uid)}
+                onReauth={startOAuth}
+                onPoolTag={async (tag) => {
+                  await api.setAccountPoolTag(a.uid, tag);
+                  await reloadAccounts();
+                }}
+                onClearAuthInvalid={async () => {
+                  await api.clearAccountAuthInvalid(a.uid);
+                  message.success("已清除掉号标记与冷却");
+                  await reloadAccounts();
+                }}
+                onClearCooldown={async () => {
+                  await api.clearAccountCooldown(a.uid);
+                  message.success("已解除该账号全部冷却");
+                  await reloadAux();
                 }}
               />
             </Col>
@@ -296,6 +478,11 @@ function AccountCard({
   onToggle,
   onDelete,
   onTags,
+  modelCooldowns,
+  onReauth,
+  onPoolTag,
+  onClearAuthInvalid,
+  onClearCooldown,
 }: {
   a: Account;
   onRefresh: () => void;
@@ -303,6 +490,11 @@ function AccountCard({
   onToggle: (v: boolean) => void;
   onDelete: () => void;
   onTags: () => void;
+  modelCooldowns: ModelCooldownItem[];
+  onReauth: () => void;
+  onPoolTag: (tag: string) => Promise<void>;
+  onClearAuthInvalid: () => Promise<void>;
+  onClearCooldown: () => Promise<void>;
 }) {
   const q = a.quota;
   const [open, setOpen] = useState(false);
@@ -360,7 +552,9 @@ function AccountCard({
           <Tag color={a.account_type === "enterprise" ? "gold" : "blue"}>
             {a.account_type === "enterprise" ? "企业" : "个人"}
           </Tag>
-          {a.has_local_token ? (
+          {a.auth_invalid ? (
+            <Tag color="red">登录已失效</Tag>
+          ) : a.has_local_token ? (
             <Tag color="green">凭证就绪</Tag>
           ) : (
             <Tag color="red">需重新授权</Tag>
@@ -368,6 +562,52 @@ function AccountCard({
           {a.today_checked_in && <Tag color="purple">今日已签</Tag>}
           {a.streak_days > 0 && <Tag>连续 {a.streak_days} 天</Tag>}
         </Space>
+
+        <Space size={8} wrap style={{ fontSize: 12 }}>
+          <span style={{ opacity: 0.75 }}>用途标签：</span>
+          <Select
+            size="small"
+            value={a.pool_tag || "general"}
+            style={{ width: 200 }}
+            onChange={(v) => void onPoolTag(v)}
+            options={[
+              { value: "general", label: "通用（反代与桌面共用）" },
+              { value: "proxy", label: "反代专用（推荐号池）" },
+              { value: "desktop", label: "桌面端专用（反代可避让）" },
+            ]}
+          />
+        </Space>
+
+        {a.auth_invalid && (
+          <Alert
+            type="error"
+            showIcon
+            message="refresh token 已失效，已停止自动选用"
+            description={
+              <div>
+                <div style={{ fontSize: 12, marginBottom: 6 }}>{a.auth_invalid_reason || "官方返回凭证失效（如 12153）"}</div>
+                <Space>
+                  <Button size="small" type="primary" danger onClick={onReauth}>重新网页授权</Button>
+                  <Button size="small" onClick={() => void onClearAuthInvalid()}>强制清除标记</Button>
+                </Space>
+              </div>
+            }
+          />
+        )}
+
+        {modelCooldowns.length > 0 && (
+          <div style={{ fontSize: 12, background: "rgba(250,173,20,0.08)", borderRadius: 6, padding: 6 }}>
+            <div style={{ marginBottom: 4 }}>限流冷却中（仅指定模型受影响）：</div>
+            {modelCooldowns.map((m, i) => (
+              <Tag key={i} color={m.isQuota ? "red" : "orange"} style={{ marginBottom: 2 }}>
+                {m.model} · {m.isQuota ? "积分不足" : `${m.strikes}次429`} · 约剩 {Math.max(1, Math.ceil(m.remainSec / 60))} 分
+              </Tag>
+            ))}
+            <Button type="link" size="small" style={{ padding: 0, marginLeft: 8 }} onClick={() => void onClearCooldown()}>
+              一键解除冷却
+            </Button>
+          </div>
+        )}
 
         {a.tags.length > 0 && (
           <Space size={4} wrap>

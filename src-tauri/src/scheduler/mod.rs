@@ -45,6 +45,9 @@ pub async fn refresh_quota(state: Arc<AppState>, uids: Option<Vec<String>>) -> V
             if !list.contains(&acc.uid) {
                 continue;
             }
+        } else if acc.auth_invalid {
+            // 后台自动刷新跳过已标记掉号的账号（手动指定 uids 刷新时仍允许尝试以确认状态）。
+            continue;
         }
         let tokens = match accounts::load_token(&acc.uid) {
             Some(t) => t,
@@ -63,11 +66,24 @@ pub async fn refresh_quota(state: Arc<AppState>, uids: Option<Vec<String>>) -> V
         let tokens = if should_refresh(&tokens) && !tokens.refresh_token.is_empty() {
             match state.api.refresh_token(&tokens).await {
                 Ok(nt) => {
-                    let _ = accounts::store_token(&acc.uid, &nt);
-                    nt
+                    let _ = accounts::store_token_guarded(&acc.uid, &nt);
+                    accounts::load_token(&acc.uid).unwrap_or(nt)
                 }
                 Err(e) => {
-                    tracing::warn!("刷新 token 失败({}): {e}，继续尝试用现有 token 查询", acc.nickname);
+                    let msg = e.to_string();
+                    if crate::api::is_refresh_invalid_error(&msg) {
+                        let _ = state.accounts.set_auth_invalid(&acc.uid, true, &format!("refresh token 失效：{msg}"));
+                        tracing::warn!("账号 {} refresh token 已失效，标记掉号并停止继续请求", acc.nickname);
+                        out.push(RefreshResult {
+                            uid: acc.uid,
+                            nickname: acc.nickname,
+                            ok: false,
+                            quota: None,
+                            error: Some("登录凭证已失效（refresh token 无效），请到猫口名册重新授权".into()),
+                        });
+                        continue;
+                    }
+                    tracing::warn!("刷新 token 失败({}): {msg}，继续尝试用现有 token 查询", acc.nickname);
                     tokens
                 }
             }
@@ -87,9 +103,9 @@ pub async fn refresh_quota(state: Arc<AppState>, uids: Option<Vec<String>>) -> V
                 }
                 let _ = state.accounts.update_quota(&acc.uid, q.clone());
                 state.record_balance(&acc.uid, q.remaining);
-                // 刷新确认仍有可用余额：解除限流/积分不足冷却，避免已恢复账号一直被压着。
+                // 刷新确认仍有可用余额：只解除「积分不足」冷却，不提前打断普通 429 限流退避。
                 if q.valid_remaining_at(Utc::now().timestamp_millis()) > 0.0 {
-                    state.clear_cooling(&acc.uid);
+                    state.clear_quota_cooling(&acc.uid);
                 }
                 out.push(RefreshResult { uid: acc.uid, nickname: acc.nickname, ok: true, quota: Some(q), error: None });
             }
@@ -120,6 +136,17 @@ pub async fn checkin_all(state: Arc<AppState>) -> Vec<CheckinResult> {
 
 pub async fn checkin_one(state: Arc<AppState>, uid: &str) -> CheckinResult {
     let nickname = state.accounts.get(uid).map(|a| a.nickname).unwrap_or_default();
+    if state.accounts.get(uid).map(|a| a.auth_invalid).unwrap_or(false) {
+        return CheckinResult {
+            uid: uid.to_string(),
+            nickname,
+            ok: false,
+            reward: 0.0,
+            already: false,
+            streak: 0,
+            message: "登录凭证已失效，请先重新网页授权".into(),
+        };
+    }
     let tokens = match accounts::load_token(uid) {
         Some(t) => t,
         None => {
@@ -137,7 +164,7 @@ pub async fn checkin_one(state: Arc<AppState>, uid: &str) -> CheckinResult {
     let tokens = if should_refresh(&tokens) && !tokens.refresh_token.is_empty() {
         match state.api.refresh_token(&tokens).await {
             Ok(nt) => {
-                let _ = accounts::store_token(uid, &nt);
+                let _ = accounts::store_token_guarded(uid, &nt);
                 nt
             }
             Err(_) => tokens,
@@ -311,6 +338,97 @@ pub async fn start(app: AppHandle, state: Arc<AppState>) -> WmResult<JobSchedule
             let handle = handle.clone();
             Box::pin(async move {
                 travel_tick(handle, st).await;
+            })
+        })?;
+        sched.add(job).await?;
+    }
+
+    // 每日 Token 保活：每分钟 tick，到点（或已过点且今日未跑过）主动刷新一次 refresh_token（不消耗积分）。
+    {
+        static KEEPALIVE_DONE: once_cell::sync::Lazy<std::sync::Mutex<String>> =
+            once_cell::sync::Lazy::new(|| std::sync::Mutex::new(String::new()));
+        let st = state.clone();
+        let job = Job::new_async("0 * * * * *", move |_uuid, _l| {
+            let st = st.clone();
+            Box::pin(async move {
+                let (enabled, hour, min) = {
+                    let s = st.settings.read().unwrap();
+                    let (h, m) = parse_hm(&s.token_keepalive_time);
+                    (s.token_keepalive_enabled, h, m)
+                };
+                if !enabled {
+                    return;
+                }
+                let now = Local::now();
+                if now.hour() * 60 + now.minute() < hour * 60 + min {
+                    return;
+                }
+                let today = now.format("%Y-%m-%d").to_string();
+                {
+                    let mut done = KEEPALIVE_DONE.lock().unwrap();
+                    if *done == today {
+                        return;
+                    }
+                    *done = today;
+                }
+                let res = keepalive_tokens(st).await;
+                tracing::info!("每日 Token 保活完成：{}/{} 成功", res.iter().filter(|r| r.ok).count(), res.len());
+            })
+        })?;
+        sched.add(job).await?;
+    }
+
+    // 已达成奖励自动领取：默认关闭；开启后每天执行一次（仅领官方标记 completed 的任务、可兑换档位与已到站旅行）。
+    {
+        static REWARD_CLAIM_DONE: once_cell::sync::Lazy<std::sync::Mutex<String>> =
+            once_cell::sync::Lazy::new(|| std::sync::Mutex::new(String::new()));
+        let st = state.clone();
+        let handle = app.clone();
+        let job = Job::new_async("0 * * * * *", move |_uuid, _l| {
+            let st = st.clone();
+            let handle = handle.clone();
+            Box::pin(async move {
+                if !st.settings.read().unwrap().reward_auto_claim_enabled {
+                    return;
+                }
+                let today = Local::now().format("%Y-%m-%d").to_string();
+                {
+                    let mut done = REWARD_CLAIM_DONE.lock().unwrap();
+                    if *done == today {
+                        return;
+                    }
+                    *done = today;
+                }
+                let res = claim_available_rewards(st.clone(), None).await;
+                let claimed: u32 = res.iter().map(|r| r.claimed_count).sum();
+                if claimed > 0 {
+                    let _ = refresh_quota(st.clone(), None).await;
+                    let _ = handle.emit("rewards-claimed", &res);
+                }
+            })
+        })?;
+        sched.add(job).await?;
+    }
+
+    // CodeBuddy CLI 后续会话默认账号自动轮换：每分钟检查间隔，仅更新配置文件，不碰正在运行的会话。
+    {
+        let st = state.clone();
+        let handle = app.clone();
+        let job = Job::new_async("30 * * * * *", move |_uuid, _l| {
+            let st = st.clone();
+            let handle = handle.clone();
+            Box::pin(async move {
+                if !st.settings.read().unwrap().cli_rotate_enabled {
+                    return;
+                }
+                match crate::cli_switch::rotate_best_account(&st, false).await {
+                    Ok(v) => {
+                        if v.get("rotated").and_then(|x| x.as_bool()).unwrap_or(false) {
+                            let _ = handle.emit("cli-rotated", &v);
+                        }
+                    }
+                    Err(e) => tracing::warn!("CLI 自动轮换跳过：{e}"),
+                }
             })
         })?;
         sched.add(job).await?;
@@ -510,4 +628,203 @@ pub fn next_refresh_in(last: Option<DateTime<Utc>>) -> i64 {
         }
         None => 0,
     }
+}
+
+/// 确保拿到可用 access token：临近过期先 refresh（带 JWT `iat` 代次保护落盘）；
+/// 若 refresh 被判为 refresh token 失效（如 12153），标记 `auth_invalid` 并返回友好中文错误。
+pub(crate) async fn ensure_fresh_token(
+    state: &Arc<AppState>,
+    uid: &str,
+) -> crate::error::WmResult<crate::wbauth::AuthTokens> {
+    use crate::error::WmError;
+    let acc = state.accounts.get(uid).ok_or_else(|| WmError::NotFound("账号不在名册中".into()))?;
+    if acc.auth_invalid {
+        return Err(WmError::Biz(format!(
+            "账号「{}」登录凭证已失效（{}），请先在猫口名册重新网页授权",
+            acc.nickname,
+            if acc.auth_invalid_reason.is_empty() { "refresh token 已失效" } else { &acc.auth_invalid_reason }
+        )));
+    }
+    let tokens = accounts::load_token(uid)
+        .ok_or_else(|| WmError::Credential("无本地凭证，请先网页授权".into()))?;
+    if should_refresh(&tokens) && !tokens.refresh_token.is_empty() {
+        match state.api.refresh_token(&tokens).await {
+            Ok(nt) => {
+                let _ = accounts::store_token_guarded(uid, &nt);
+                return Ok(accounts::load_token(uid).unwrap_or(nt));
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if crate::api::is_refresh_invalid_error(&msg) {
+                    let _ = state.accounts.set_auth_invalid(uid, true, &format!("refresh token 失效：{msg}"));
+                    return Err(WmError::Biz("登录凭证已失效（refresh token 无效），请重新网页授权".into()));
+                }
+                // 非吊销类错误（如临时网络失败）：若 access token 本身还没到期则继续用
+                if let Some(exp) = tokens.expires_at {
+                    if Utc::now().timestamp_millis() < exp - 30_000 {
+                        return Ok(tokens);
+                    }
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(tokens)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeepaliveResult {
+    pub uid: String,
+    pub nickname: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+/// 主动刷新全部未掉号、未停用账号的 refresh_token（延长 refresh token 生命周期，不消耗积分）。
+pub async fn keepalive_tokens(state: Arc<AppState>) -> Vec<KeepaliveResult> {
+    let mut out = Vec::new();
+    let now_ms = Utc::now().timestamp_millis();
+    for acc in state.accounts.enabled_accounts() {
+        if acc.auth_invalid {
+            continue;
+        }
+        let Some(tokens) = accounts::load_token(&acc.uid) else { continue };
+        if tokens.refresh_token.is_empty() {
+            continue;
+        }
+        if tokens.refresh_expires_at.map(|e| e <= now_ms).unwrap_or(false) {
+            let _ = state.accounts.set_auth_invalid(&acc.uid, true, "refresh token 已过有效期");
+            out.push(KeepaliveResult { uid: acc.uid, nickname: acc.nickname, ok: false, message: "refresh token 已过期，需重新授权".into() });
+            continue;
+        }
+        let r = match state.api.refresh_token(&tokens).await {
+            Ok(nt) => {
+                let written = accounts::store_token_guarded(&acc.uid, &nt).unwrap_or(false);
+                if !written {
+                    // 本机已有更新 token（例如官方桌面端刚刷新过），检查是否仍有效；不失效则恢复凭证标记
+                    let cur_ok = accounts::load_token(&acc.uid).map(|c| c.expires_at.map(|e| e > now_ms).unwrap_or(true)).unwrap_or(false);
+                    if cur_ok {
+                        let _ = state.accounts.set_auth_invalid(&acc.uid, false, "");
+                    }
+                }
+                KeepaliveResult {
+                    uid: acc.uid.clone(),
+                    nickname: acc.nickname.clone(),
+                    ok: true,
+                    message: if written { "已刷新 token 保活".into() } else { "本机已有更新凭证，已保留".into() },
+                }
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if crate::api::is_refresh_invalid_error(&msg) {
+                    let _ = state.accounts.set_auth_invalid(&acc.uid, true, &format!("refresh token 失效：{msg}"));
+                    KeepaliveResult { uid: acc.uid.clone(), nickname: acc.nickname.clone(), ok: false, message: "refresh token 已失效，请重新授权".into() }
+                } else {
+                    KeepaliveResult { uid: acc.uid.clone(), nickname: acc.nickname.clone(), ok: false, message: format!("刷新失败：{}", msg.chars().take(120).collect::<String>()) }
+                }
+            }
+        };
+        out.push(r);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewardClaimAccountResult {
+    pub uid: String,
+    pub nickname: String,
+    pub claimed_count: u32,
+    pub details: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// 只领取「官方已判定达成、尚未领取」的奖励：
+/// - 成长任务：仅 accept_status == "completed" 的调 /tasks/{code}/claim；
+/// - 连登里程碑：仅 redemption_status.tiers 中状态明确为可兑换的调 /redeem；
+/// - 猫猫旅行：仅 state == "arrived"（已到站未领）的调 /travel/claim。
+/// 绝不调用任务接受/行为上报接口，绝不伪造遥测。
+pub async fn claim_available_rewards(state: Arc<AppState>, uids: Option<Vec<String>>) -> Vec<RewardClaimAccountResult> {
+    let mut out = Vec::new();
+    for acc in state.accounts.all() {
+        if let Some(list) = &uids {
+            if !list.contains(&acc.uid) {
+                continue;
+            }
+        } else if !acc.enabled || acc.auth_invalid {
+            continue;
+        }
+        let mut res = RewardClaimAccountResult {
+            uid: acc.uid.clone(),
+            nickname: acc.nickname.clone(),
+            claimed_count: 0,
+            details: Vec::new(),
+            error: None,
+        };
+        let tokens = match ensure_fresh_token(&state, &acc.uid).await {
+            Ok(t) => t,
+            Err(e) => {
+                res.error = Some(e.to_string());
+                out.push(res);
+                continue;
+            }
+        };
+
+        // 1) 成长任务（仅 completed）
+        match state.api.fetch_growth_tasks(&tokens).await {
+            Ok(tasks_json) => {
+                let todo = crate::api::parse_completed_task_codes(&tasks_json);
+                for (code, name) in todo {
+                    match state.api.claim_growth_task(&tokens, &code).await {
+                        Ok(_) => {
+                            res.claimed_count += 1;
+                            res.details.push(format!("任务奖励「{name}」已领取"));
+                        }
+                        Err(e) => res.details.push(format!("任务「{name}」领取失败：{}", short_err(&e.to_string()))),
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                }
+            }
+            Err(e) => res.details.push(format!("成长任务查询失败：{}", short_err(&e.to_string()))),
+        }
+
+        // 2) 连登里程碑（仅明确可兑换档位）
+        if let Ok(streak_json) = state.api.fetch_growth_streak(&tokens).await {
+            for tier in crate::api::parse_redeemable_tiers(&streak_json) {
+                match state.api.redeem_growth_tier(&tokens, &tier).await {
+                    Ok(_) => {
+                        res.claimed_count += 1;
+                        res.details.push(format!("连登 {tier} 档位奖励已领取"));
+                    }
+                    Err(e) => res.details.push(format!("连登 {tier} 兑换失败：{}", short_err(&e.to_string()))),
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+        }
+
+        // 3) 旅行到站奖励（仅 arrived 且官方未领取）
+        if let Ok(st) = state.api.buddy_travel_status(&tokens).await {
+            if st.state == "arrived" {
+                match state.api.buddy_travel_claim(&tokens).await {
+                    Ok(_) => {
+                        res.claimed_count += 1;
+                        res.details.push("已到站的猫猫旅行奖励已领取".into());
+                    }
+                    Err(e) => res.details.push(format!("旅行奖励领取失败：{}", short_err(&e.to_string()))),
+                }
+            }
+        }
+
+        if res.claimed_count > 0 {
+            let _ = refresh_quota(state.clone(), Some(vec![acc.uid.clone()])).await;
+        }
+        out.push(res);
+    }
+    out
+}
+
+fn short_err(s: &str) -> String {
+    s.chars().take(100).collect()
 }

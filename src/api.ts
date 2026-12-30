@@ -16,6 +16,9 @@ import type {
   HistoryMap,
   ModelInfo,
   OAuthPoll,
+  CliStatus,
+  RewardClaimAccountResult,
+  UpdateCheckResult,
   OAuthStart,
   PrivacyStatus,
   ProxyStatus,
@@ -49,6 +52,31 @@ export const api = {
     invoke<void>("set_account_enabled", { uid, enabled }),
   setAccountTags: (uid: string, tags: string[]) =>
     invoke<void>("set_account_tags", { uid, tags }),
+  setAccountPoolTag: (uid: string, tag: string) =>
+    invoke<void>("set_account_pool_tag", { uid, tag }),
+  clearAccountAuthInvalid: (uid: string) =>
+    invoke<void>("clear_account_auth_invalid", { uid }),
+  clearAccountCooldown: (uid: string) =>
+    invoke<void>("clear_account_cooldown", { uid }),
+  runTokenKeepaliveNow: () =>
+    invoke<{ uid: string; nickname: string; ok: boolean; message: string }[]>("run_token_keepalive_now"),
+  claimRewardsNow: (uids?: string[]) =>
+    invoke<RewardClaimAccountResult[]>("claim_rewards_now", { uids: uids ?? null }),
+  codebuddyCliStatus: () => invoke<CliStatus>("codebuddy_cli_status"),
+  codebuddyCliSwitch: (uid: string) =>
+    invoke<{ ok: boolean; message: string }>("codebuddy_cli_switch", { uid }),
+  codebuddyCliRotateNow: (force?: boolean) =>
+    invoke<{ rotated?: boolean; activeNickname?: string; message?: string; reason?: string }>("codebuddy_cli_rotate_now", {
+      force: force ?? null,
+    }),
+  desktopClientSwitch: (uid: string) =>
+    invoke<{ ok: boolean; backupPath?: string; message: string }>("desktop_client_switch", { uid }),
+  clientConfigPreview: (target: string) =>
+    invoke<{ target: string; path: string; content: string; note: string }>("client_config_preview", { target }),
+  clientConfigWrite: (target: string) =>
+    invoke<{ ok: boolean; path: string; backupPath?: string; message: string }>("client_config_write", { target }),
+  checkUpdate: () => invoke<UpdateCheckResult>("check_update"),
+  openReleaseUrl: (url: string) => invoke<void>("open_release_url", { url }),
   deleteAccount: (uid: string) => invoke<void>("delete_account", { uid }),
   refreshQuota: (uids?: string[]) =>
     invoke<RefreshResult[]>("refresh_quota", { uids: uids ?? null }),
