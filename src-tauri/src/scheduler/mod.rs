@@ -92,12 +92,21 @@ pub async fn refresh_quota(state: Arc<AppState>, uids: Option<Vec<String>>) -> V
         };
         let mut q_res = state.api.fetch_quota(&tokens).await;
         // access token 被其它客户端刷新顶失效时，强制 refresh 一次并重试一次
+        let mut refresh_failed_invalid = false;
         if let Err(e) = &q_res {
             if e.to_string().contains("401") && !tokens.refresh_token.is_empty() {
-                if let Ok(nt) = state.api.refresh_token(&tokens).await {
-                    let _ = accounts::store_token_guarded(&acc.uid, &nt);
-                    if let Some(fresh) = accounts::load_token(&acc.uid).or(Some(nt)) {
-                        q_res = state.api.fetch_quota(&fresh).await;
+                match state.api.refresh_token(&tokens).await {
+                    Ok(nt) => {
+                        let _ = accounts::store_token_guarded(&acc.uid, &nt);
+                        if let Some(fresh) = accounts::load_token(&acc.uid).or(Some(nt)) {
+                            q_res = state.api.fetch_quota(&fresh).await;
+                        }
+                    }
+                    Err(re) => {
+                        let rmsg = re.to_string();
+                        if crate::api::is_refresh_invalid_error(&rmsg) || rmsg.contains("401") {
+                            refresh_failed_invalid = true;
+                        }
                     }
                 }
             }
@@ -115,20 +124,31 @@ pub async fn refresh_quota(state: Arc<AppState>, uids: Option<Vec<String>>) -> V
                 }
                 let _ = state.accounts.update_quota(&acc.uid, q.clone());
                 state.record_balance(&acc.uid, q.remaining);
-                // 刷新确认仍有可用余额：只解除「积分不足」冷却，不提前打断普通 429 限流退避。
                 if q.valid_remaining_at(Utc::now().timestamp_millis()) > 0.0 {
                     state.clear_quota_cooling(&acc.uid);
                 }
                 out.push(RefreshResult { uid: acc.uid, nickname: acc.nickname, ok: true, quota: Some(q), error: None });
             }
             Err(e) => {
-                tracing::warn!("刷新积分失败({}): {e}", acc.nickname);
+                let clean_err = e.to_string().replace("上游错误: 上游错误:", "上游错误:");
+                if clean_err.contains("401") && (refresh_failed_invalid || accounts::load_token(&acc.uid).map(|t| t.refresh_token.is_empty()).unwrap_or(true)) {
+                    let _ = state.accounts.set_auth_invalid(&acc.uid, true, "积分查询 401 且 token 刷新未通过（凭证已被吊销/互顶失效）");
+                    out.push(RefreshResult {
+                        uid: acc.uid,
+                        nickname: acc.nickname,
+                        ok: false,
+                        quota: None,
+                        error: Some("登录凭证已失效，请到猫口名册点击「重新网页授权」".into()),
+                    });
+                    continue;
+                }
+                tracing::warn!("刷新积分失败({}): {clean_err}", acc.nickname);
                 out.push(RefreshResult {
                     uid: acc.uid,
                     nickname: acc.nickname,
                     ok: false,
                     quota: None,
-                    error: Some(e.to_string()),
+                    error: Some(clean_err),
                 })
             }
         }
