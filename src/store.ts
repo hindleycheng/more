@@ -10,6 +10,7 @@ export const defaultSettings: AppSettings = {
     port: 8765,
     apiKey: "",
     strategy: "smart",
+    expiringWindowDays: 7,
     contextWindow: 128000,
     reasoningEffort: "medium",
     defaultModel: "wb-balanced",

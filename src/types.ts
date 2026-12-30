@@ -95,7 +95,7 @@ export interface CheckinResult {
   message: string;
 }
 
-export type Strategy = "round-robin" | "smart" | "drain";
+export type Strategy = "round-robin" | "smart" | "drain" | "expire-first";
 
 export interface ProxySettings {
   enabled: boolean;
@@ -103,6 +103,7 @@ export interface ProxySettings {
   port: number;
   apiKey: string;
   strategy: Strategy;
+  expiringWindowDays: number;
   contextWindow: number;
   reasoningEffort: string; // low/medium/high/none
   defaultModel: string;

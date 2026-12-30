@@ -306,13 +306,17 @@ function AccountCard({
 }) {
   const q = a.quota;
   const [open, setOpen] = useState(false);
+  const nowMs = Date.now();
   const pct = q && q.total > 0 ? Math.round((q.remaining / q.total) * 100) : 0;
-  // 卡片概览只列「还有剩余」的批次（按到期升序）：已用完的批次没有到期压力，
-  // 列出「0 · 剩 X 天」会让用户困惑，故折叠成一句汇总，完整历史看积分清单抽屉。
+  // 卡片概览只列「未过期且还有剩余」的批次（按到期升序）：已过期/已用完的批次不再计入可用。
   const activeResources = (q?.resources || [])
-    .filter((r) => r.remaining > 0)
+    .filter((r) => r.remaining > 0 && !r.expired && (!r.expire_at || r.expire_at > nowMs))
     .sort((a, b) => (a.expire_at ?? Infinity) - (b.expire_at ?? Infinity));
   const usedUpCount = (q?.resources?.length || 0) - activeResources.length;
+  const nearestValidExpire = activeResources.find((r) => r.expire_at)?.expire_at ?? null;
+  const exp7Amount = activeResources
+    .filter((r) => r.expire_at && r.expire_at - nowMs <= 7 * 86400000)
+    .reduce((s, r) => s + r.remaining, 0);
   const uidTail = a.uid.length > 4 ? "…" + a.uid.slice(-4) : a.uid;
 
   return (
@@ -391,7 +395,7 @@ function AccountCard({
                 </span>{" "}
                 <span style={{ opacity: 0.5, fontSize: 12 }}>/ {fmtNum(q.total)}</span>
               </span>
-              {q.expiring_soon && <Tag color="orange">有积分即将到期</Tag>}
+              {exp7Amount > 0 && <Tag color="orange">7 天内到期 {fmtNum(exp7Amount)}</Tag>}
             </div>
             <Progress
               percent={pct}
@@ -400,6 +404,9 @@ function AccountCard({
             />
             <div style={{ fontSize: 12, opacity: 0.6 }}>
               已用 {fmtNum(q.used)} · 更新于 {fmtTime(q.updated_at)}
+            </div>
+            <div style={{ fontSize: 12, opacity: 0.75 }}>
+              最近到期：{nearestValidExpire ? fmtExpire(nearestValidExpire).text : "无近期到期 / 长期有效"}
             </div>
             {(activeResources.length > 0 || usedUpCount > 0) && (
               <div style={{ marginTop: 4 }}>

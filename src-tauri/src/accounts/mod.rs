@@ -48,6 +48,36 @@ pub struct QuotaSnapshot {
     pub updated_at: DateTime<Utc>,
 }
 
+impl QuotaSnapshot {
+    /// 剔除已过期批次后的可用剩余积分；无批次明细时回落到快照总额。
+    pub fn valid_remaining_at(&self, now_ms: i64) -> f64 {
+        if self.resources.is_empty() {
+            return self.remaining.max(0.0);
+        }
+        self.resources
+            .iter()
+            .filter(|r| batch_usable(r, now_ms))
+            .map(|r| r.remaining)
+            .sum()
+    }
+
+    /// 剔除已过期/已用完批次后的最近到期时间（毫秒）；无有效到期批次返回 None。
+    pub fn valid_soonest_expire_at(&self, now_ms: i64) -> Option<i64> {
+        self.resources
+            .iter()
+            .filter(|r| batch_usable(r, now_ms))
+            .filter_map(|r| r.expire_at)
+            .min()
+    }
+}
+
+/// 批次当前是否仍可用：有余量、未过期、且到期时间在未来（防快照内 expired 标志滞后）。
+fn batch_usable(r: &QuotaResource, now_ms: i64) -> bool {
+    r.remaining > 0.0
+        && !r.expired
+        && r.expire_at.map(|e| e > now_ms).unwrap_or(true)
+}
+
 /// 落盘的账号元数据（不含 token）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {

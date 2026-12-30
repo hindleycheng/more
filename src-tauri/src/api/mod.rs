@@ -497,13 +497,15 @@ impl ApiClient {
             ));
         }
 
-        let remaining: f64 = resources.iter().map(|r| r.remaining).sum();
-        let total: f64 = resources.iter().map(|r| r.total).sum();
-        let used: f64 = resources.iter().map(|r| r.used).sum();
+        // 总额与最近到期均剔除已过期的批次：过期但仍显示 remaining 的资源不应计入可用余额，
+        // 也不能让 past 时间戳参与 soonest_expire_at 而误导路由。
+        let remaining: f64 = resources.iter().filter(|r| !r.expired).map(|r| r.remaining.max(0.0)).sum();
+        let total: f64 = resources.iter().filter(|r| !r.expired).map(|r| r.total).sum();
+        let used: f64 = resources.iter().filter(|r| !r.expired).map(|r| r.used).sum();
         let soonest_expire_at = resources
             .iter()
-            .filter(|r| r.remaining > 0.0)
-            .filter_map(|r| r.expire_at)
+            .filter(|r| r.remaining > 0.0 && !r.expired)
+            .filter_map(|r| r.expire_at.filter(|e| *e > now))
             .min();
         let expiring_soon = resources.iter().any(|r| r.expiring_soon && r.remaining > 0.0);
 
@@ -1057,11 +1059,16 @@ fn num_with_slice(obj: &Value, keys: &[&str]) -> Option<f64> {
 /// 解析到期时间：优先 DeductionEndTime/ExpiredTime；若它比 CycleEndTime 晚超过
 /// 一年则视其为长期占位、改用 CycleEndTime；最终距 now 超两年则视为长期有效（None）。
 fn resolve_expire_at(obj: &Value, now: i64) -> Option<i64> {
-    let deduction = parse_ts_ms(obj.get(first_key(
+    // 注意不能用 ? 提前返回：某对象只给 CycleEndTime（无 DeductionEndTime）时也应正常解析。
+    let deduction = first_key(
         obj,
         &["DeductionEndTime", "deductionEndTime", "ExpiredTime", "expiredTime"],
-    )?));
-    let cycle = parse_ts_ms(obj.get(first_key(obj, &["CycleEndTime", "cycleEndTime"])?));
+    )
+    .and_then(|k| obj.get(k))
+    .and_then(|v| parse_ts_ms(Some(v)));
+    let cycle = first_key(obj, &["CycleEndTime", "cycleEndTime"])
+        .and_then(|k| obj.get(k))
+        .and_then(|v| parse_ts_ms(Some(v)));
     let override_ms = EXPIRY_CYCLE_OVERRIDE_DAYS * 24 * 3600 * 1000;
     let expire = match (deduction, cycle) {
         (Some(d), Some(c)) if d.saturating_sub(c) > override_ms => Some(c),

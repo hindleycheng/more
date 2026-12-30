@@ -66,7 +66,10 @@ pub async fn refresh_quota(state: Arc<AppState>, uids: Option<Vec<String>>) -> V
                     let _ = accounts::store_token(&acc.uid, &nt);
                     nt
                 }
-                Err(_) => tokens,
+                Err(e) => {
+                    tracing::warn!("刷新 token 失败({}): {e}，继续尝试用现有 token 查询", acc.nickname);
+                    tokens
+                }
             }
         } else {
             tokens
@@ -84,15 +87,22 @@ pub async fn refresh_quota(state: Arc<AppState>, uids: Option<Vec<String>>) -> V
                 }
                 let _ = state.accounts.update_quota(&acc.uid, q.clone());
                 state.record_balance(&acc.uid, q.remaining);
+                // 刷新确认仍有可用余额：解除限流/积分不足冷却，避免已恢复账号一直被压着。
+                if q.valid_remaining_at(Utc::now().timestamp_millis()) > 0.0 {
+                    state.clear_cooling(&acc.uid);
+                }
                 out.push(RefreshResult { uid: acc.uid, nickname: acc.nickname, ok: true, quota: Some(q), error: None });
             }
-            Err(e) => out.push(RefreshResult {
-                uid: acc.uid,
-                nickname: acc.nickname,
-                ok: false,
-                quota: None,
-                error: Some(e.to_string()),
-            }),
+            Err(e) => {
+                tracing::warn!("刷新积分失败({}): {e}", acc.nickname);
+                out.push(RefreshResult {
+                    uid: acc.uid,
+                    nickname: acc.nickname,
+                    ok: false,
+                    quota: None,
+                    error: Some(e.to_string()),
+                })
+            }
         }
     }
     out
@@ -210,16 +220,27 @@ pub async fn checkin_one(state: Arc<AppState>, uid: &str) -> CheckinResult {
 pub async fn start(app: AppHandle, state: Arc<AppState>) -> WmResult<JobScheduler> {
     let sched = JobScheduler::new().await?;
 
-    // 积分刷新：每 10 分钟
+    // 积分刷新：启动时立即刷一次（避免首 10 分钟用旧快照路由），之后每 10 分钟刷新。
     {
         let st = state.clone();
+        let handle = app.clone();
         let job = Job::new_async("0 0/10 * * * *", move |_uuid, _l| {
             let st = st.clone();
+            let handle = handle.clone();
             Box::pin(async move {
-                let _ = refresh_quota(st, None).await;
+                let results = refresh_quota(st, None).await;
+                let _ = handle.emit("quota-refreshed", &results);
             })
         })?;
         sched.add(job).await?;
+
+        let st_init = state.clone();
+        let handle_init = app.clone();
+        tokio::spawn(async move {
+            let results = refresh_quota(st_init, None).await;
+            tracing::info!("启动即刷新积分完成：{}/{} 成功", results.iter().filter(|r| r.ok).count(), results.len());
+            let _ = handle_init.emit("quota-refreshed", &results);
+        });
     }
 
     // 自动签到：每分钟 tick 一次；到点（或已过点且今日未跑过）触发一次批量签到。

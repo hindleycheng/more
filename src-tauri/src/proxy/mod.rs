@@ -4,7 +4,9 @@
 //! - /v1/models、/v1/more/quota、/v1/more/health
 //! 上游为 {domain}/v2/chat/completions（强制流式，非流式客户端自动组装）。
 
-use std::sync::Arc;
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use axum::{
     body::{Body, Bytes},
@@ -15,7 +17,8 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use chrono::{Local, Utc};
+use chrono::{Local, TimeZone, Utc};
+use once_cell::sync::Lazy;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::Notify;
@@ -339,6 +342,18 @@ fn is_known_model(state: &Arc<AppState>, model: &str) -> bool {
 }
 
 // ---------- 调度 ----------
+const DAY_MS: i64 = 24 * 3600 * 1000;
+/// 普通 429 限流冷却（5 分钟）；期间若积分刷新确认有余量会提前解除。
+const RATE_LIMIT_COOLDOWN_MS: i64 = 5 * 60_000;
+/// 明确积分不足/额度耗尽冷却（30 分钟）；每次积分刷新确认有效余额 > 0 即提前解除。
+const QUOTA_EXHAUSTED_COOLDOWN_MS: i64 = 30 * 60_000;
+
+/// 自上次积分快照以来，本地反代已消耗的真实积分（uid -> (快照 updated_at 毫秒, 累计消耗积分)）。
+/// 积分后台每 10 分钟才刷一次，用上游流返回的真实 `usage.credit` 做请求间扣减估算，
+/// 避免把一个快过期小批次或余额已见底的账号在两次刷新间隙里一直猛打。
+static CREDIT_DELTA: Lazy<Mutex<HashMap<String, (i64, f64)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
 fn select_candidates(state: &Arc<AppState>, session_hash: &str) -> Vec<Account> {
     let ps = state.proxy_settings();
     let mut enabled: Vec<Account> = state
@@ -352,39 +367,204 @@ fn select_candidates(state: &Arc<AppState>, session_hash: &str) -> Vec<Account> 
     }
     enabled.retain(|a| !state.is_cooling(&a.uid));
     if enabled.is_empty() {
-        // 全在冷却则放行全部，给一次机会
-        enabled = state.accounts.enabled_accounts();
+        // 全在冷却则放行全部有凭证的账号，给一次机会
+        enabled = state
+            .accounts
+            .enabled_accounts()
+            .into_iter()
+            .filter(|a| accounts::load_token(&a.uid).is_some())
+            .collect();
     }
 
-    // 会话粘性优先
-    if let Some(uid) = state.sticky_account(session_hash, ps.sticky_ttl_min) {
-        if let Some(pos) = enabled.iter().position(|a| a.uid == uid) {
-            let acc = enabled.remove(pos);
-            enabled.insert(0, acc);
-        }
-    }
-
-    match ps.strategy {
+    let sticky_uid = state.sticky_account(session_hash, ps.sticky_ttl_min);
+    let mut ordered = match ps.strategy {
         Strategy::RoundRobin => {
             let mut c = state.rr_cursor.lock().unwrap();
             let n = enabled.len().max(1);
             let start = *c % n;
             *c = c.wrapping_add(1);
-            let mut v = enabled.clone();
+            let mut v = enabled;
             v.rotate_left(start);
             v
         }
         Strategy::Drain => {
             // 集中消耗余额最少的
-            enabled.sort_by(|a, b| remaining(a).partial_cmp(&remaining(b)).unwrap_or(std::cmp::Ordering::Equal));
-            enabled
+            let mut v = enabled;
+            v.sort_by(|a, b| remaining(a).partial_cmp(&remaining(b)).unwrap_or(Ordering::Equal));
+            v
         }
         Strategy::Smart => {
-            // 余额多的优先，粘性账号已置顶
-            enabled.sort_by(|a, b| remaining(b).partial_cmp(&remaining(a)).unwrap_or(std::cmp::Ordering::Equal));
-            enabled
+            // 余额多的优先
+            let mut v = enabled;
+            v.sort_by(|a, b| remaining(b).partial_cmp(&remaining(a)).unwrap_or(Ordering::Equal));
+            v
+        }
+        Strategy::ExpireFirst => {
+            let deltas = local_credit_deltas(&enabled);
+            order_expire_first(
+                enabled,
+                ps.expiring_window_days,
+                Utc::now().timestamp_millis(),
+                &deltas,
+                sticky_uid.as_deref(),
+            )
+        }
+    };
+
+    // 非到期优先策略：先做策略排序/轮询，再把粘性账号置顶。
+    // （旧实现先置顶再排序，Smart/Drain/RoundRobin 会把置顶冲掉，属于 bug。）
+    if ps.strategy != Strategy::ExpireFirst {
+        promote_sticky(&mut ordered, sticky_uid.as_deref());
+    }
+
+    if let Some(top) = ordered.first() {
+        tracing::info!(
+            "选号：策略 {:?}，首选 {}（候选 {} 个）",
+            ps.strategy,
+            top.nickname,
+            ordered.len()
+        );
+    }
+    ordered
+}
+
+fn promote_sticky(list: &mut Vec<Account>, sticky_uid: Option<&str>) {
+    let Some(uid) = sticky_uid else { return };
+    if let Some(pos) = list.iter().position(|a| a.uid == uid) {
+        if pos > 0 {
+            let acc = list.remove(pos);
+            list.insert(0, acc);
         }
     }
+}
+
+fn local_credit_deltas(accounts: &[Account]) -> HashMap<String, f64> {
+    let map = CREDIT_DELTA.lock().unwrap();
+    let mut out = HashMap::with_capacity(accounts.len());
+    for a in accounts {
+        let Some(q) = &a.quota else { continue };
+        let ts = q.updated_at.timestamp_millis();
+        if let Some((dts, used)) = map.get(&a.uid) {
+            if *dts == ts {
+                out.insert(a.uid.clone(), *used);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ExpiryRank {
+    /// 0 = 窗口内即将到期且有余量；1 = 其他有余量或余额未知；2 = 已知无可用余额。
+    tier: u8,
+    /// 最近有效到期时间（仅正余量、未过期批次；无则 i64::MAX）。
+    next_expire: i64,
+    /// 窗口内即将到期积分的估算剩余（扣除本地已消耗）。
+    expiring_remaining: f64,
+    /// 剔除已过期批次后的总可用剩余估算（扣除本地已消耗）。
+    valid_remaining: f64,
+}
+
+fn expiry_rank(a: &Account, window_ms: i64, now_ms: i64, consumed_delta: f64) -> ExpiryRank {
+    let Some(q) = &a.quota else {
+        // 从未拉到过快照：归第二梯队并按 0 余额参与排序，排在已知正余额之后、已知零余额之前。
+        return ExpiryRank {
+            tier: 1,
+            next_expire: i64::MAX,
+            expiring_remaining: 0.0,
+            valid_remaining: 0.0,
+        };
+    };
+    let mut window_exp_raw = 0.0;
+    for r in &q.resources {
+        if r.remaining <= 0.0 || r.expired {
+            continue;
+        }
+        if let Some(e) = r.expire_at {
+            if e > now_ms && e.saturating_sub(now_ms) <= window_ms {
+                window_exp_raw += r.remaining;
+            }
+        }
+    }
+    let next_expire = q.valid_soonest_expire_at(now_ms).unwrap_or(i64::MAX);
+    let raw_valid = q.valid_remaining_at(now_ms);
+    let valid_remaining = (raw_valid - consumed_delta).max(0.0);
+    let expiring_remaining = (window_exp_raw - consumed_delta).max(0.0);
+
+    let tier = if window_exp_raw > 0.0 {
+        0
+    } else if valid_remaining > 0.0 {
+        1
+    } else {
+        2
+    };
+    ExpiryRank { tier, next_expire, expiring_remaining, valid_remaining }
+}
+
+fn compare_expiry_rank(a: &ExpiryRank, b: &ExpiryRank) -> Ordering {
+    a.tier.cmp(&b.tier).then_with(|| match a.tier {
+        0 => a
+            .next_expire
+            .cmp(&b.next_expire)
+            .then_with(|| b.expiring_remaining.partial_cmp(&a.expiring_remaining).unwrap_or(Ordering::Equal))
+            .then_with(|| b.valid_remaining.partial_cmp(&a.valid_remaining).unwrap_or(Ordering::Equal)),
+        1 => b.valid_remaining.partial_cmp(&a.valid_remaining).unwrap_or(Ordering::Equal),
+        // tier 2 全部估算余额为 0，返回 Equal 让稳定排序保持原有顺序
+        _ => Ordering::Equal,
+    })
+}
+
+fn same_local_day(a: i64, b: i64) -> bool {
+    if a == i64::MAX || b == i64::MAX {
+        return false;
+    }
+    match (Local.timestamp_millis_opt(a).single(), Local.timestamp_millis_opt(b).single()) {
+        (Some(da), Some(db)) => da.date_naive() == db.date_naive(),
+        _ => false,
+    }
+}
+
+/// 到期优先纯排序（不依赖 AppState，便于单测）：
+/// - 第一梯队：窗口内有将到期积分的账号，按最近到期升序、到期剩余多者优先；
+/// - 第二梯队：其余有余量或余额未知的账号，按有效剩余降序；
+/// - 第三梯队：估算已无可用余额的账号沉底兜底；
+/// - 粘性只在同一梯队内生效：第一梯队还要求最近到期在**同一自然日**且估算临期剩余 > 0，
+///   避免跨到期日锁死在旧账号，也避免同日多个账号间每请求乱跳。
+fn order_expire_first(
+    mut list: Vec<Account>,
+    window_days: u32,
+    now_ms: i64,
+    consumed: &HashMap<String, f64>,
+    sticky_uid: Option<&str>,
+) -> Vec<Account> {
+    let window_ms = window_days.max(1) as i64 * DAY_MS;
+    let ranks: HashMap<String, ExpiryRank> = list
+        .iter()
+        .map(|a| {
+            let delta = consumed.get(&a.uid).copied().unwrap_or(0.0);
+            (a.uid.clone(), expiry_rank(a, window_ms, now_ms, delta))
+        })
+        .collect();
+    list.sort_by(|a, b| compare_expiry_rank(&ranks[&a.uid], &ranks[&b.uid]));
+
+    if let Some(suid) = sticky_uid {
+        if let Some(pos) = list.iter().position(|a| a.uid == suid) {
+            if pos > 0 {
+                let rf = &ranks[&list[0].uid];
+                let rs = &ranks[&list[pos].uid];
+                let can_promote = rs.tier == rf.tier
+                    && match rf.tier {
+                        0 => rs.expiring_remaining > 0.0 && same_local_day(rf.next_expire, rs.next_expire),
+                        _ => true,
+                    };
+                if can_promote {
+                    let acc = list.remove(pos);
+                    list.insert(0, acc);
+                }
+            }
+        }
+    }
+    list
 }
 
 fn remaining(a: &Account) -> f64 {
@@ -467,17 +647,22 @@ async fn forward_once(
     let status = resp.status();
     let code = status.as_u16();
 
-    // 401：刷新一次重试；429/积分耗尽：冷却并换号
+    // 401：鉴权失效冷却 10 分钟并换号（重新授权/积分刷新确认有余量后自动解除）；
+    // 429/积分耗尽：冷却并换号（积分刷新确认有余量后提前解除冷却）。
     if code == 401 {
-        state.cool_down(&acc.uid, 15_000);
+        state.cool_down(&acc.uid, 10 * 60_000);
+        tracing::warn!("账号 {} 鉴权失效(401)，冷却 10 分钟", acc.nickname);
         return Err(format!("账号 {} 鉴权失效(401)", acc.uid));
-    }
-    if code == 429 || is_quota_exhausted(status, &resp).await {
-        state.cool_down(&acc.uid, 60_000);
-        return Err(format!("账号 {} 限流/积分不足({code})", acc.uid));
     }
     if !status.is_success() {
         let txt = resp.text().await.unwrap_or_default();
+        if code == 429 || is_quota_exhausted_text(&txt) {
+            let exhausted = is_quota_exhausted_text(&txt);
+            let cooldown = if exhausted { QUOTA_EXHAUSTED_COOLDOWN_MS } else { RATE_LIMIT_COOLDOWN_MS };
+            state.cool_down(&acc.uid, cooldown);
+            tracing::warn!("账号 {} 触发冷却 {} 秒（HTTP {code}，积分不足={exhausted}）", acc.uid, cooldown / 1000);
+            return Err(format!("账号 {} 限流/积分不足({code})", acc.uid));
+        }
         dump_chat_debug(&upstream_req, code, &txt);
         let head: String = txt.chars().take(200).collect();
         return Err(format!("上游 {code}: {head}"));
@@ -495,9 +680,22 @@ async fn forward_once(
     }
 }
 
-// 由于 reqwest 不能既判断 body 又透传，这里对 429 之外的错误码用状态判断即可。
-async fn is_quota_exhausted(_status: StatusCode, _resp: &reqwest::Response) -> bool {
-    false
+/// 非 2xx 响应体里识别明确的额度/积分耗尽信号（只在非成功响应时读取 body，不影响流式透传）。
+fn is_quota_exhausted_text(txt: &str) -> bool {
+    let lower = txt.to_lowercase();
+    [
+        "insufficient_quota",
+        "insufficient balance",
+        "insufficient credits",
+        "quota_exceeded",
+        "余额不足",
+        "积分不足",
+        "额度不足",
+        "积分已用尽",
+        "额度已用尽",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
 }
 
 /// 上游强制流式，收集 SSE chunks 后组装为 OpenAI 非流式 JSON 响应。
@@ -732,6 +930,22 @@ fn log_usage_by_uid(
         .get("credit")
         .and_then(|c| c.as_f64())
         .unwrap_or_else(|| total as f64 / 1000.0);
+    if credits > 0.0 {
+        // 记录自当前快照以来的本地真实消耗，供下次选号扣减估算（快照更新后自动清零重算）。
+        let q_ts = state
+            .accounts
+            .get(uid)
+            .and_then(|a| a.quota)
+            .map(|q| q.updated_at.timestamp_millis())
+            .unwrap_or(0);
+        let mut m = CREDIT_DELTA.lock().unwrap();
+        let entry = m.entry(uid.to_string()).or_insert((q_ts, 0.0));
+        if entry.0 != q_ts {
+            *entry = (q_ts, credits);
+        } else {
+            entry.1 += credits;
+        }
+    }
     let _ = state.usage.record(&RequestLog {
         ts: Utc::now().timestamp_millis(),
         uid: uid.to_string(),
@@ -806,5 +1020,208 @@ mod preflight_tests {
         assert!(preflight(&ps("127.0.0.1", "0123456789abcdef", 8765)).is_ok());
         assert!(preflight(&ps("localhost", "0123456789abcdef", 18765)).is_ok());
         assert!(preflight(&ps("::1", "0123456789abcdef", 18765)).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+    use crate::accounts::{QuotaResource, QuotaSnapshot};
+    use chrono::Local;
+
+    fn ts(y: i32, m: u32, d: u32, h: u32) -> i64 {
+        Local.with_ymd_and_hms(y, m, d, h, 0, 0).single().unwrap().timestamp_millis()
+    }
+
+    fn res(rem: f64, exp: Option<i64>) -> QuotaResource {
+        QuotaResource {
+            package_code: "test".into(),
+            name: "测试包".into(),
+            used: 0.0,
+            total: rem,
+            remaining: rem,
+            expire_at: exp,
+            expired: exp.map(|e| e <= ts(2027, 1, 10, 12)).unwrap_or(false),
+            expiring_soon: false,
+        }
+    }
+
+    fn acc(uid: &str, resources: Vec<QuotaResource>) -> Account {
+        let remaining: f64 = resources.iter().filter(|r| !r.expired).map(|r| r.remaining).sum();
+        Account {
+            uid: uid.into(),
+            uin: String::new(),
+            account_type: String::new(),
+            nickname: uid.into(),
+            source: "oauth".into(),
+            tags: vec![],
+            enabled: true,
+            quota: Some(QuotaSnapshot {
+                used: 0.0,
+                total: remaining,
+                remaining,
+                plan: String::new(),
+                soonest_expire_at: None,
+                expiring_soon: false,
+                resources,
+                updated_at: Utc::now(),
+            }),
+            last_used_at: None,
+            today_checked_in: false,
+            streak_days: 0,
+            has_local_token: true,
+            created_at: Utc::now(),
+        }
+    }
+
+    fn no_quota_acc(uid: &str) -> Account {
+        let mut a = acc(uid, vec![]);
+        a.quota = None;
+        a
+    }
+
+    fn uids(v: &[Account]) -> Vec<&str> {
+        v.iter().map(|a| a.uid.as_str()).collect()
+    }
+
+    #[test]
+    fn 第一梯队按最近到期升序_同日不同时刻不误判() {
+        let now = ts(2027, 1, 10, 12);
+        let long = acc("long", vec![res(5000.0, None)]);
+        let day2 = acc("day2", vec![res(1000.0, Some(ts(2027, 1, 12, 8)))]);
+        let tmr_big = acc("tmr_big", vec![res(80.0, Some(ts(2027, 1, 11, 20)))]);
+        let tmr_small = acc("tmr_small", vec![res(5.0, Some(ts(2027, 1, 11, 8))), res(500.0, None)]);
+
+        let out = order_expire_first(vec![long, day2, tmr_big, tmr_small], 7, now, &HashMap::new(), None);
+        assert_eq!(uids(&out), vec!["tmr_small", "tmr_big", "day2", "long"]);
+    }
+
+    #[test]
+    fn 已过期但标志滞后的批次不算临期且不算有效余额() {
+        let now = ts(2027, 1, 10, 12);
+        // 标志位 expired=false 但到期时间在过去：必须视为已过期
+        let stale = acc("stale_expired", vec![res(999.0, Some(now - 60_000))]);
+        let long = acc("long_ok", vec![res(200.0, None)]);
+        let exp = acc("expiring", vec![res(10.0, Some(now + 2 * DAY_MS))]);
+
+        assert_eq!(stale.quota.as_ref().unwrap().valid_remaining_at(now), 0.0);
+        let out = order_expire_first(vec![stale.clone(), long.clone(), exp.clone()], 7, now, &HashMap::new(), None);
+        assert_eq!(uids(&out), vec!["expiring", "long_ok", "stale_expired"]);
+
+        // 同一账号混有已过期大批次 + 1 小时后到期的有效小批次：
+        // 有效余额只算 10（不含 999），最近到期取 1 小时后（不取过去的时间戳），排在 2 天后到期之前。
+        let mixed = acc("mixed", vec![res(999.0, Some(now - 60_000)), res(10.0, Some(now + 3600_000))]);
+        assert_eq!(mixed.quota.as_ref().unwrap().valid_remaining_at(now), 10.0);
+        assert_eq!(mixed.quota.as_ref().unwrap().valid_soonest_expire_at(now), Some(now + 3600_000));
+        let out2 = order_expire_first(vec![exp, long, stale, mixed], 7, now, &HashMap::new(), None);
+        assert_eq!(uids(&out2), vec!["mixed", "expiring", "long_ok", "stale_expired"]);
+    }
+
+    #[test]
+    fn 临期窗口天数可配置() {
+        let now = ts(2027, 1, 10, 12);
+        let d8 = acc("d8", vec![res(100.0, Some(now + 8 * DAY_MS))]);
+        let long = acc("long", vec![res(500.0, None)]);
+
+        let out7 = order_expire_first(vec![d8.clone(), long.clone()], 7, now, &HashMap::new(), None);
+        assert_eq!(uids(&out7), vec!["long", "d8"], "8 天后到期不在 7 天窗口内，应排长期正余额之后");
+
+        let out10 = order_expire_first(vec![d8, long], 10, now, &HashMap::new(), None);
+        assert_eq!(uids(&out10), vec!["d8", "long"], "窗口放宽到 10 天后进入第一梯队");
+    }
+
+    #[test]
+    fn 无快照账号不冒充无限余额_零余额沉底() {
+        let now = ts(2027, 1, 10, 12);
+        let unknown = no_quota_acc("unknown");
+        let zero = acc("zero", vec![res(0.0, None)]);
+        let pos = acc("pos", vec![res(120.0, None)]);
+
+        let out = order_expire_first(vec![zero, unknown, pos], 7, now, &HashMap::new(), None);
+        assert_eq!(uids(&out), vec!["pos", "unknown", "zero"]);
+    }
+
+    #[test]
+    fn 本地真实消耗扣减影响同刻排序与余额见底() {
+        let now = ts(2027, 1, 10, 12);
+        let exp_at = now + 2 * 3600_000; // 同为今日 14:00
+        let a = acc("a200", vec![res(200.0, Some(exp_at))]);
+        let b = acc("b150", vec![res(150.0, Some(exp_at))]);
+        // 另有第三账号 c 用于验证消费估算见底沉底
+        let c = acc("c_small", vec![res(30.0, None)]);
+
+        let out0 = order_expire_first(vec![b.clone(), a.clone()], 7, now, &HashMap::new(), None);
+        assert_eq!(uids(&out0), vec!["a200", "b150"]);
+
+        let mut used = HashMap::new();
+        used.insert("a200".to_string(), 100.0); // 200 - 100 = 100 < 150
+        let out1 = order_expire_first(vec![b, a], 7, now, &used, None);
+        assert_eq!(uids(&out1), vec!["b150", "a200"]);
+
+        // 无临期账号 c 本地已扣满 30 → 沉底到 tier 2，排在 unknown 后
+        used.insert("c_small".to_string(), 30.0);
+        let out2 = order_expire_first(vec![no_quota_acc("u"), c], 7, now, &used, None);
+        assert_eq!(uids(&out2), vec!["u", "c_small"]);
+    }
+
+    #[test]
+    fn 到期优先下粘性只在同一到期日梯队内生效() {
+        let now = ts(2027, 1, 10, 12);
+        let tmr_8 = acc("tmr_8", vec![res(50.0, Some(ts(2027, 1, 11, 8)))]);
+        let tmr_20 = acc("tmr_20", vec![res(80.0, Some(ts(2027, 1, 11, 20)))]);
+        let d2 = acc("d2", vec![res(80.0, Some(ts(2027, 1, 12, 8)))]);
+        let long = acc("long", vec![res(900.0, None)]);
+        let input = vec![tmr_8, tmr_20, d2, long];
+
+        // 1. 粘性账号与首选同一天到期 → 允许置顶
+        let out = order_expire_first(input.clone(), 7, now, &HashMap::new(), Some("tmr_20"));
+        assert_eq!(uids(&out), vec!["tmr_20", "tmr_8", "d2", "long"]);
+
+        // 2. 粘性账号明天后天才到期 → 不允许跨到期日置顶
+        let out = order_expire_first(input.clone(), 7, now, &HashMap::new(), Some("d2"));
+        assert_eq!(uids(&out), vec!["tmr_8", "tmr_20", "d2", "long"]);
+
+        // 3. 第一梯队存在时，第二梯队的长期余额粘性账号不能抢位
+        let out = order_expire_first(input.clone(), 7, now, &HashMap::new(), Some("long"));
+        assert_eq!(uids(&out), vec!["tmr_8", "tmr_20", "d2", "long"]);
+
+        // 4. 全是第二梯队（无临期）时，同梯队内粘性置顶生效
+        let l1 = acc("l1", vec![res(500.0, None)]);
+        let l2 = acc("l2", vec![res(800.0, None)]);
+        let out = order_expire_first(vec![l1, l2], 7, now, &HashMap::new(), Some("l1"));
+        assert_eq!(uids(&out), vec!["l1", "l2"]);
+    }
+
+    #[test]
+    fn 非到期优先策略的粘性置顶不被排序冲掉() {
+        let a = acc("a", vec![res(100.0, None)]);
+        let b = acc("b", vec![res(500.0, None)]);
+        let c = acc("c", vec![res(200.0, None)]);
+        let mut sorted = vec![b, c, a]; // 已按余额降序
+        promote_sticky(&mut sorted, Some("a"));
+        assert_eq!(uids(&sorted), vec!["a", "b", "c"]);
+        // 粘性账号不在候选里时不变
+        promote_sticky(&mut sorted, Some("missing"));
+        assert_eq!(uids(&sorted), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn 积分耗尽文本识别不误伤上下文超限() {
+        assert!(is_quota_exhausted_text("{\"error\":\"积分不足，请充值\"}"));
+        assert!(is_quota_exhausted_text("Insufficient_Quota: insufficient balance"));
+        assert!(!is_quota_exhausted_text("maximum context length exceeded"));
+        assert!(!is_quota_exhausted_text("rate limit exceeded for model"));
+    }
+
+    #[test]
+    fn 策略枚举序列化为_expire_first() {
+        assert_eq!(serde_json::to_value(Strategy::ExpireFirst).unwrap(), serde_json::json!("expire-first"));
+        let mut ps = crate::state::ProxySettings::default();
+        assert_eq!(ps.expiring_window_days, 7);
+        // 旧 settings.json 无 expiringWindowDays 字段时按默认 7 解析
+        let v = serde_json::json!({});
+        ps = serde_json::from_value(v).unwrap();
+        assert_eq!(ps.expiring_window_days, 7);
+        assert_eq!(ps.strategy, Strategy::Smart);
     }
 }

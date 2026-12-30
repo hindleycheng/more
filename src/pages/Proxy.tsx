@@ -106,6 +106,7 @@ export default function Proxy() {
   const enabled = Form.useWatch("enabled", form);
   const apiKey = Form.useWatch("apiKey", form);
   const defaultModel = Form.useWatch("defaultModel", form);
+  const strategy = Form.useWatch("strategy", form);
 
   // 模型下拉：以官方列表为准；若已保存的默认模型不在列表中（自定义/未刷新），补进去以免丢失显示。
   const modelOptions = useMemo(() => {
@@ -211,6 +212,7 @@ export default function Proxy() {
                   <Form.Item name="strategy" label="调度策略">
                     <Select
                       options={[
+                        { value: "expire-first", label: "到期优先（快过期先用）" },
                         { value: "smart", label: "智能（余额优先）" },
                         { value: "round-robin", label: "轮询" },
                         { value: "drain", label: "集中消耗（低余额优先）" },
@@ -285,7 +287,28 @@ export default function Proxy() {
                     <InputNumber style={{ width: "100%" }} min={1} max={10} />
                   </Form.Item>
                 </Col>
+                {strategy === "expire-first" && (
+                  <Col span={12}>
+                    <Form.Item
+                      name="expiringWindowDays"
+                      label="临期窗口（天）"
+                      tooltip="多少天内到期的积分算「即将到期」，默认 7 天"
+                      extra="窗口内到期的账号优先用；无临期积分的账号作为兜底"
+                    >
+                      <InputNumber style={{ width: "100%" }} min={1} max={365} step={1} />
+                    </Form.Item>
+                  </Col>
+                )}
               </Row>
+              {strategy === "expire-first" && (
+                <Alert
+                  type="info"
+                  showIcon
+                  style={{ marginBottom: 16 }}
+                  message="到期优先如何选号"
+                  description="先用最近到期且有余额的账号；同一到期日保留会话粘性，不同到期日自动切到更早到期的账号。限流/积分不足会自动冷却换号，积分刷新确认有余量后恢复。仅作用于走本地反代的请求；账号内部扣哪个批次由官方计费决定。"
+                />
+              )}
 
               <Divider />
               <Button type="primary" loading={saving} onClick={onSave}>

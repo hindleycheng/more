@@ -19,6 +19,8 @@ pub enum Strategy {
     RoundRobin,
     Smart,
     Drain,
+    /// 到期优先（FEFO）：优先路由到有窗口内即将到期积分的账号。
+    ExpireFirst,
 }
 
 impl Default for Strategy {
@@ -36,6 +38,8 @@ pub struct ProxySettings {
     /// 访问本地反代所需的 key；留空表示不校验
     pub api_key: String,
     pub strategy: Strategy,
+    /// 到期优先策略的临期窗口（天）：窗口内到期的积分优先消耗，默认 7 天。
+    pub expiring_window_days: u32,
     /// 上下文窗口（token），注入上游前据此裁剪
     pub context_window: u32,
     /// 默认思考强度：low/medium/high/none
@@ -56,6 +60,7 @@ impl Default for ProxySettings {
             port: 8765,
             api_key: String::new(),
             strategy: Strategy::default(),
+            expiring_window_days: 7,
             context_window: 128_000,
             reasoning_effort: "medium".into(),
             default_model: "wb-balanced".into(),

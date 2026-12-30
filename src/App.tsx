@@ -2,6 +2,7 @@ import { Component, useEffect, useMemo, useState } from "react";
 import type { ErrorInfo, ReactNode } from "react";
 import { ConfigProvider, Layout, theme as antdTheme } from "antd";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import zhCN from "antd/locale/zh_CN";
 import type { ThemeConfig } from "antd";
 import { useStore } from "./store";
@@ -105,6 +106,22 @@ export default function App() {
   useEffect(() => {
     void init();
   }, [init]);
+
+  // 后端启动即刷新积分、之后每 10 分钟自动刷新，这里同步刷新账号卡片显示。
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    listen("quota-refreshed", () => {
+      void useStore.getState().reloadAccounts();
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   const isDark = settings.theme === "dark" || (settings.theme === "system" && sysDark);
 
