@@ -439,46 +439,52 @@ pub async fn travel_overview(state: State<'_, Arc<AppState>>) -> R<Value> {
     let enabled = st.accounts.enabled_accounts();
     let api = st.api.clone();
 
-    // 拿一个 token 来获取共享配置（地点列表）
-    let tokens_first = enabled
-        .iter()
-        .find_map(|a| accounts::load_token(&a.uid));
+    // 共享地点配置：优先用第一个能刷出新 token 的健康账号获取
+    let mut config: Vec<Value> = Vec::new();
+    for a in enabled.iter().filter(|a| !a.auth_invalid) {
+        if let Ok(t) = scheduler::ensure_fresh_token(&st, &a.uid).await {
+            let cfg = api.buddy_travel_config(&t).await.unwrap_or_default();
+            if !cfg.is_empty() {
+                config = cfg
+                    .into_iter()
+                    .map(|l| serde_json::to_value(&l).unwrap_or(Value::Null))
+                    .collect();
+                break;
+            }
+        }
+    }
 
-    let config: Vec<Value> = match &tokens_first {
-        Some(t) => api
-            .buddy_travel_config(t)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|l| serde_json::to_value(&l).unwrap_or(Value::Null))
-            .collect(),
-        None => Vec::new(),
-    };
-
-    // 并发查各账号状态
+    // 并发查各账号状态（先 ensure_fresh_token；遇 401 强制刷新一次 token 再重试一次）
     let mut handles = Vec::new();
     for acc in &enabled {
-        let Some(tokens) = accounts::load_token(&acc.uid) else {
-            continue;
-        };
+        let st_c = st.clone();
         let api = api.clone();
         let uid = acc.uid.clone();
         let nickname = acc.nickname.clone();
         handles.push(tauri::async_runtime::spawn(async move {
-            let status = match api.buddy_travel_status(&tokens).await {
-                Ok(s) => serde_json::to_value(&s).unwrap_or(Value::Null),
-                Err(e) => json!({"error": e.to_string()}),
+            let status_result = query_travel_with_retry(&st_c, &api, &uid).await;
+            let status = match status_result {
+                Ok((s, t)) => {
+                    // 一并拉取旅行台账（服务端真实记录），供前端展示“今日几次/各赚多少/是否到账”。
+                    let records = match api.buddy_travel_records(&t, 1, 20).await {
+                        Ok(r) => serde_json::to_value(&r).unwrap_or_else(|_| json!([])),
+                        Err(_) => json!([]),
+                    };
+                    return json!({
+                        "uid": uid,
+                        "nickname": nickname,
+                        "status": serde_json::to_value(&s).unwrap_or(Value::Null),
+                        "records": records,
+                    });
+                }
+                Err(msg) => json!({"error": msg}),
             };
-            // 一并拉取旅行台账（服务端真实记录），供前端展示“今日几次/各赚多少/是否到账”。
-            let records = match api.buddy_travel_records(&tokens, 1, 20).await {
-                Ok(r) => serde_json::to_value(&r).unwrap_or_else(|_| json!([])),
-                Err(_) => json!([]),
-            };
+            let _ = status;
             json!({
                 "uid": uid,
                 "nickname": nickname,
                 "status": status,
-                "records": records,
+                "records": [],
             })
         }));
     }
@@ -496,6 +502,46 @@ pub async fn travel_overview(state: State<'_, Arc<AppState>>) -> R<Value> {
         "autoEnabled": settings.auto_enabled,
         "locationPolicy": settings.location_policy,
     }))
+}
+
+/// 查询旅行状态：带 token 保活预检与 401 强制刷新重试；refresh token 失效时给出明确中文指引而非原始报错。
+async fn query_travel_with_retry(
+    st: &Arc<AppState>,
+    api: &std::sync::Arc<crate::api::ApiClient>,
+    uid: &str,
+) -> Result<(crate::api::TravelStatus, crate::wbauth::AuthTokens), String> {
+    let is_401 = |s: &str| s.contains("401") || s.to_lowercase().contains("unauthorized");
+
+    let t0 = match scheduler::ensure_fresh_token(st, uid).await {
+        Ok(t) => t,
+        Err(e) => return Err(e.to_string()),
+    };
+    match api.buddy_travel_status(&t0).await {
+        Ok(s) => Ok((s, t0)),
+        Err(e) if is_401(&e.to_string()) => {
+            if let Some(cur) = accounts::load_token(uid) {
+                if !cur.refresh_token.is_empty() {
+                    match api.refresh_token(&cur).await {
+                        Ok(nt) => {
+                            let _ = accounts::store_token_guarded(uid, &nt);
+                            let fresh = accounts::load_token(uid).unwrap_or(nt);
+                            if let Ok(s2) = api.buddy_travel_status(&fresh).await {
+                                return Ok((s2, fresh));
+                            }
+                        }
+                        Err(re) => {
+                            let rmsg = re.to_string();
+                            if crate::api::is_refresh_invalid_error(&rmsg) {
+                                let _ = st.accounts.set_auth_invalid(uid, true, &format!("refresh token 失效：{rmsg}"));
+                            }
+                        }
+                    }
+                }
+            }
+            Err("登录凭证已失效（可能是官方客户端同时在线刷新了 token）。请到「猫口名册」重新网页授权，或为该账号点「重新网页授权」更新登录态。".into())
+        }
+        Err(e) => Err(e.to_string().replace("上游错误: 上游错误:", "上游错误:")),
+    }
 }
 
 /// 派猫出发。

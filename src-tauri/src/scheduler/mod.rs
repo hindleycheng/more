@@ -90,7 +90,19 @@ pub async fn refresh_quota(state: Arc<AppState>, uids: Option<Vec<String>>) -> V
         } else {
             tokens
         };
-        match state.api.fetch_quota(&tokens).await {
+        let mut q_res = state.api.fetch_quota(&tokens).await;
+        // access token 被其它客户端刷新顶失效时，强制 refresh 一次并重试一次
+        if let Err(e) = &q_res {
+            if e.to_string().contains("401") && !tokens.refresh_token.is_empty() {
+                if let Ok(nt) = state.api.refresh_token(&tokens).await {
+                    let _ = accounts::store_token_guarded(&acc.uid, &nt);
+                    if let Some(fresh) = accounts::load_token(&acc.uid).or(Some(nt)) {
+                        q_res = state.api.fetch_quota(&fresh).await;
+                    }
+                }
+            }
+        }
+        match q_res {
             Ok(mut q) => {
                 if let Ok(st) = state.api.fetch_status(&tokens).await {
                     let plan = st
