@@ -111,7 +111,12 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: windows-nsis
-          path: out
+          path: dist-artifacts
+      - name: 归拢 exe（产物 zip 内含嵌套目录，必须先扁平化）
+        run: |
+          mkdir -p out
+          find dist-artifacts -type f -name '*.exe' -exec cp {} out/ \;
+          ls -la out
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.prepare.outputs.version }}
@@ -131,8 +136,12 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: macos-*
-          merge-multiple: true
-          path: out
+          path: dist-artifacts
+      - name: 归拢 dmg（扁平化嵌套目录）
+        run: |
+          mkdir -p out
+          find dist-artifacts -type f -name '*.dmg' -exec cp {} out/ \;
+          ls -la out
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.prepare.outputs.version }}
