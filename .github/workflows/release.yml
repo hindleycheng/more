@@ -11,9 +11,6 @@ on:
         type: boolean
         default: false
 
-# 构建产物不含作者私人名片：src/assets/wechat-card.png 不入库。
-# 若希望 CI 产物也带名片，在仓库 Secrets 里配 WECHAT_CARD_B64（base64 后的 PNG），
-# 下面的步骤会在构建前还原；不配置则自动使用占位图，构建照常成功。
 permissions:
   contents: write
 
@@ -32,17 +29,6 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: 还原私人名片（若配置了 Secret）
-        shell: bash
-        run: |
-          if [ -n "${WECHAT_CARD_B64:-}" ]; then
-            printf '%s' "$WECHAT_CARD_B64" | base64 -d > src/assets/wechat-card.png
-            echo "已还原真名片"
-          else
-            echo "未配置 WECHAT_CARD_B64，使用占位图"
-          fi
-        env:
-          WECHAT_CARD_B64: ${{ secrets.WECHAT_CARD_B64 }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -74,13 +60,6 @@ jobs:
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
-      - name: 还原私人名片（若配置了 Secret）
-        run: |
-          if [ -n "${WECHAT_CARD_B64:-}" ]; then
-            printf '%s' "$WECHAT_CARD_B64" | base64 -d > src/assets/wechat-card.png
-          fi
-        env:
-          WECHAT_CARD_B64: ${{ secrets.WECHAT_CARD_B64 }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -144,4 +123,3 @@ jobs:
           body: |
             自动构建产物。未做 Apple 签名与公证：macOS 首次打开若提示「已损坏」，
             执行 `xattr -cr /Applications/More.app`。Windows 为 NSIS 安装包。
-            若安装包里没有作者微信名片，说明 CI 未配置 WECHAT_CARD_B64，属正常情况。

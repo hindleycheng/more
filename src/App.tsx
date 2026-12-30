@@ -7,7 +7,6 @@ import zhCN from "antd/locale/zh_CN";
 import type { ThemeConfig } from "antd";
 import { useStore } from "./store";
 import { api } from "./api";
-import { ContactCard } from "./ui";
 import "./nest.css";
 
 import Nest from "./pages/Nest";
@@ -202,7 +201,7 @@ export default function App() {
             </div>
           </div>
 
-          {/* 导航单独滚动：底部名片固定在侧栏底部，窗口矮的时候也不会把二维码挤出可视区。 */}
+          {/* 导航单独滚动：底部信息固定在侧栏底部，窗口矮的时候导航区内部滚动。 */}
           <nav className="cn-side-nav">
             <div className="cn-nav-group">猫 窝</div>
             {PRIMARY.map((m) => (
@@ -230,8 +229,7 @@ export default function App() {
           </nav>
 
           <div className="cn-side-foot">
-            <ContactCard />
-            <div style={{ marginTop: 10 }}>
+            <div>
               第三方独立工具，与 WorkBuddy 官方无关
               <br />
               <span className="lnk" onClick={() => setThemePref(isDark ? "light" : "dark")}>
