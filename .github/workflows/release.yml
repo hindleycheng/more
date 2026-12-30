@@ -102,24 +102,43 @@ jobs:
           name: macos-x86_64
           path: src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
 
-  release:
+  # Windows 与 macOS 分开上传同一 Release：macOS runner 排队/容量波动不再拖住 Windows 发布。
+  release-windows:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [prepare, windows, macos-apple-silicon, macos-intel]
+    needs: [prepare, windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
-          path: dist-artifacts
-      - name: 归拢产物
-        run: |
-          mkdir -p out
-          find dist-artifacts -type f \( -name '*.dmg' -o -name '*.exe' \) -exec cp {} out/ \;
-          ls -la out
+          name: windows-nsis
+          path: out
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.prepare.outputs.version }}
           files: out/*
           draft: ${{ github.event.inputs.draft == 'true' }}
           body: |
-            自动构建产物。未做 Apple 签名与公证：macOS 首次打开若提示「已损坏」，
-            执行 `xattr -cr /Applications/More.app`。Windows 为 NSIS 安装包。
+            号池「到期优先」自动路由（默认 7 天临期窗口、同日梯队粘性），修复系统代理绕过与启动积分刷新。
+            所有构建统一不含微信名片与弹窗。未做代码签名与公证：macOS 首次打开若提示「已损坏」，
+            执行 `xattr -cr /Applications/More.app`。Windows 为 NSIS 安装包（另附免安装绿色版 More.exe）。
+
+  # tag 构建成功后自动补传；也可在 macOS runner 容量恢复后通过 workflow_dispatch（main 分支）单独补传 dmg。
+  release-macos:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: [prepare, macos-apple-silicon, macos-intel]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: macos-*
+          merge-multiple: true
+          path: out
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.prepare.outputs.version }}
+          files: out/*.dmg
+          draft: ${{ github.event.inputs.draft == 'true' }}
+          body: |
+            号池「到期优先」自动路由（默认 7 天临期窗口、同日梯队粘性），修复系统代理绕过与启动积分刷新。
+            所有构建统一不含微信名片与弹窗。未做代码签名与公证：macOS 首次打开若提示「已损坏」，
+            执行 `xattr -cr /Applications/More.app`。Windows 为 NSIS 安装包（另附免安装绿色版 More.exe）。
